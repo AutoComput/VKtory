@@ -181,7 +181,7 @@ struct Presenter {
     held_full: bool,
     /// The line's pixels, read by the blend draw (rewritten only once `fence` says the last
     /// present is done).
-    panel: Option<crate::dev::Buf>,
+    panel: line::Panel,
     /// The overlay's blend draw for the swapchain of the moment (none: it could not be made; the
     /// held frame is shown without the line, said once on stderr).
     blend: Option<blend::Blend>,
@@ -259,7 +259,7 @@ impl Presenter {
                 keep: true,
                 held: None,
                 held_full: false,
-                panel: None,
+                panel: line::Panel::default(),
                 blend: None,
                 scale: match scale::Scale::new(d) {
                     Ok(s) => Some(s),
@@ -862,10 +862,7 @@ impl Drop for Presenter {
                 // Its command buffer with it.
                 self.dev.destroy_command_pool(self.pool, None);
             }
-            if let Some(b) = self.panel.take() {
-                self.dev.destroy_buffer(b.buf, None);
-                self.dev.free_memory(b.mem, None);
-            }
+            self.panel.free(&self.dev);
             // Gone already if the game window was destroyed (an error event nobody reads then).
             (self.x.destroy_window)(self.conn, self.child);
             (self.x.flush)(self.conn);
