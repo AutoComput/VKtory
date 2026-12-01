@@ -51,6 +51,8 @@ pub(crate) struct Policy {
     /// No copy fitted at this time: none tried again for a while.
     full: Option<Instant>,
     last_line: Option<Instant>,
+    /// Blocks in `wet` by what first wrote them (`WHY`).
+    wet_why: [u64; 6],
     pub(crate) copied: u64,
     pub(crate) let_go: u64,
 }
@@ -61,11 +63,22 @@ fn on() -> bool {
     *ON.get_or_init(|| crate::envc!("VKB_VRAM_COPY").ok().map_or(cfg!(windows), |v| v.trim() != "0"))
 }
 
+/// `VKB_VRAM_COPY=3` (study, wrong on purpose): buffers the GPU writes through unordered views get
+/// copies too, as if it only read them. What it writes then stays in VRAM: the title's CPU reads
+/// the bytes from before the copy, and a CPU write there drops what the GPU wrote. For measuring
+/// what the frame costs with those buffers in VRAM.
+pub(crate) fn study() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envc!("VKB_VRAM_COPY").is_ok_and(|v| v.trim() == "3"))
+}
+
 fn blocks_of(addr: u64, len: u64) -> std::ops::Range<u64> {
     addr / PAGE..(addr.saturating_add(len.max(1)) + PAGE - 1) / PAGE
 }
 
 impl Policy {
+    const WHY: [&'static str; 6] = ["unordered views", "copies", "readbacks, queries, labels", "textures in place", "buffers made for unordered access", "textures the GPU writes"];
+
     fn watch(&mut self, b: u64, heat: u8, now: Instant, backing: &dyn Fn(u64) -> Option<(u64, u64)>) {
         self.blocks.insert(b, St::Watching(now, heat));
         self.due.push_back((now, b));
@@ -94,7 +107,7 @@ impl Policy {
     /// The GPU writes `[addr, addr + len)` of title memory, now or later. Returns the ranges whose
     /// copies go (for `umem::Memory::shadow_demote`).
     #[must_use]
-    pub(crate) fn gpu_writes(&mut self, addr: u64, len: u64) -> Vec<(usize, u64)> {
+    pub(crate) fn gpu_writes(&mut self, addr: u64, len: u64, why: usize) -> Vec<(usize, u64)> {
         let mut gone = Vec::new();
         if !on() {
             return gone;
@@ -103,6 +116,7 @@ impl Policy {
             if !self.wet.insert(b) {
                 continue;
             }
+            self.wet_why[why] += 1;
             match self.blocks.remove(&b) {
                 Some(St::Copied(_)) => {
                     gone.push(((b * PAGE) as usize, PAGE));
@@ -216,8 +230,8 @@ impl Policy {
                     St::Hot(_) => h += 1,
                 }
             }
-            return Some(format!("vram copies: blocks copied {c} ({} MB), watched {w}, written lately {h}, GPU-written {}; copies made {} let go {}",
-                c * PAGE >> 20, self.wet.len(), self.copied, self.let_go));
+            return Some(format!("vram copies: blocks copied {c} ({} MB), watched {w}, written lately {h}, GPU-written {} ({}); copies made {} let go {}",
+                c * PAGE >> 20, self.wet.len(), Self::WHY.iter().zip(self.wet_why).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", "), self.copied, self.let_go));
         }
         None
     }
@@ -229,8 +243,9 @@ impl crate::VulkanBackend {
         self.vc.reads(addr, len, &|a| tm.and_then(|t| t.backing(a)));
     }
 
-    pub(crate) fn vc_gpu_writes(&mut self, addr: u64, len: u64) {
-        let gone = self.vc.gpu_writes(addr, len);
+    /// `why`: an index into `Policy::WHY` (the line's counts).
+    pub(crate) fn vc_gpu_writes(&mut self, addr: u64, len: u64, why: usize) {
+        let gone = self.vc.gpu_writes(addr, len, why);
         if let (false, Some(t)) = (gone.is_empty(), self.tm.as_ref()) {
             t.m.shadow_demote(&gone);
         }
@@ -239,12 +254,8 @@ impl crate::VulkanBackend {
     /// A resource of the title's at `addr`: a buffer the GPU does not write is read by it; what it
     /// may write (render target, depth, unordered access) never gets a copy.
     pub(crate) fn vc_resource(&mut self, addr: u64, size: u64, buffer: bool, flags: u32) {
-        // `VKB_VRAM_COPY=2` (study): a buffer made for unordered access counts as read until a view
-        // or a copy writes it.
-        static LOOSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let loose = *LOOSE.get_or_init(|| crate::envc!("VKB_VRAM_COPY").is_ok_and(|v| v.trim() == "2"));
-        if flags & 7 != 0 && !(loose && buffer) {
-            self.vc_gpu_writes(addr, size);
+        if flags & 7 != 0 && !(study() && buffer) {
+            self.vc_gpu_writes(addr, size, if buffer { 4 } else { 5 });
         } else if buffer {
             self.vc_reads(addr, size);
         }

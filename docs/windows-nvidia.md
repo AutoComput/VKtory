@@ -97,9 +97,32 @@ All title memory is imported host memory here, so every texture, buffer and stru
 shaders read costs this. It is the frame time: the profile's long dispatches are the ones that read
 much title memory, and the card reports itself busy at a low power draw.
 
+## VRAM copies of title blocks
+
+umem `shadow` keeps a VRAM copy of a 64 KiB block and binds it in the title window in place of the
+host pages; vkback `vramcopy` chooses the blocks: buffer memory the GPU reads and does not write, guarded
+against CPU writes by the PE side's texture-watch guards, copied after a second without a write, let go
+at the first write. `VKB_VRAM_COPY=0` turns it off, `UMEM_SHADOW_MB` bounds the VRAM.
+
+World frame, structure builder on (one run each):
+
+| Run | Blocks in VRAM | Frame | Dispatches | Barriers and descriptor copies |
+|---|---|---|---|---|
+| no copies | 0 | 1.9-2.0 s | 1574 ms | 590 ms |
+| copies of blocks the GPU only reads | 1.0 GB | 1.9 s | 1206 ms | 654 ms |
+| `VKB_VRAM_COPY=3` (study: also the buffers the GPU writes; the CPU then reads old bytes there) | 1.9 GB | 1.2-1.3 s | 720 ms | 501 ms |
+
+Of the title's memory, 4.0 GB belongs to textures the GPU writes (their images are the renderer's own)
+and 1.0 GB to buffers made for unordered access, written through unordered views: those are the
+buffers the long dispatches read and write. About 70 MB is written by the CPU every few seconds and
+stays host memory.
+
 ## Open
 
 - Five compute programs keep per-lane branches (e4a9f58e, 2da4beb3, aab1b3c7, 52ab310c, 0ae69044).
 - The cost of an epoch prologue on this device.
-- Title memory the GPU reads in VRAM (host memory is 90-200x slower to read from shaders): a VRAM copy of the pages behind the title window, kept up from the host pages.
+- Buffers the GPU writes, in VRAM with the CPU's reads served (copied back when the CPU touches them): the study mode shows 0.7 s of the frame there.
+- The blocks the CPU writes every frame (constants), read by every shader from host memory.
+- 16,000-18,000 barriers and descriptor copies a frame at ~30 us each (0.5 s).
+- Two dispatches that stay long with their buffers in VRAM (c519f7a7 283 ms, 5cf00dc3 117 ms).
 - The Series S device loss.

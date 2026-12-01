@@ -3090,7 +3090,7 @@ impl VulkanBackend {
     /// Copies title memory to title memory (split at the umem mappings' ends).
     fn copy_memory_range(&mut self, cb: vk::CommandBuffer, mut dst: u64, mut src: u64, mut len: u64) {
         let (dst0, src0, len0) = (dst, src, len);
-        self.vc_gpu_writes(dst, len);
+        self.vc_gpu_writes(dst, len, 1);
         rtcheck::copy(dst, src, len);
         crate::maporder::check(src, len);
         crate::maporder::check(dst, len);
