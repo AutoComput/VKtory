@@ -29,8 +29,12 @@ use std::sync::Mutex;
 pub const PAGE: u64 = 64 << 10;
 /// Set in a request's length: stop guarding the range (the texture went).
 pub const UNGUARD: u64 = 1 << 63;
+/// Set in a request's length: once the range's blocks are guarded, the PE side reports them
+/// written (`crate::vramcopy` in carry mode: the guard is up). The texture watch does not set it.
+pub const REPORT: u64 = 1 << 62;
 
-/// Ranges (title address, length | [`UNGUARD`]) the PE side is to guard, taken by `OP_LIVE_GUARDS`.
+/// Ranges (title address, length | [`UNGUARD`] or [`REPORT`]) the PE side is to guard, taken by
+/// `OP_LIVE_GUARDS`.
 pub static GUARD_REQUESTS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 /// Takes up to `max` requests.

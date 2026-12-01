@@ -6,14 +6,20 @@
 //! is copied ([`Policy::tick`]). A write report for it ([`Policy::written`]) lets the copy go at once
 //! and ends the guard; the block is watched again later, twice as late each time. A block the GPU
 //! writes ([`Policy::gpu_writes`]: unordered views, copies into title memory, resources the GPU may
-//! write) never gets a copy: its host pages are where the title's CPU reads the result.
+//! write) never gets a copy, through that address or any other showing the same pages: its host
+//! pages are where the title's CPU reads the result.
+//!
+//! With [`carry`], the guard is asked for with `texwatch::REPORT`: the PE side tells the block as
+//! written once its guard is up, and the block is copied at the first tick after that report
+//! ([`Policy::armed`]), so no CPU write between the request and the guard goes unseen.
 //!
 //! What this rests on: GPU writes into title memory go to a resource created for them (render
-//! target, depth or unordered access), through an unordered view, or through a copy this backend
-//! records. A shader store by address into any other memory would land in a copy and be lost.
+//! target, depth or unordered access), through an unordered view (in a table or a root view), or
+//! through a copy this backend records. A shader store by address into any other memory would land
+//! in a copy and be lost.
 
 use crate::fx::{HashMap, HashSet};
-use crate::texwatch::{GUARD_REQUESTS, PAGE, UNGUARD};
+use crate::texwatch::{GUARD_REQUESTS, PAGE, REPORT, UNGUARD};
 use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -29,6 +35,8 @@ const PER_TICK: usize = 512;
 enum St {
     /// Guard asked for at this time; the times it was written before.
     Watching(Instant, u8),
+    /// [`carry`]: told written after its guard was asked for, so the guard is up; copied next.
+    Armed(u8),
     Copied(u8),
     /// Written; watched again when its entry in `Policy::retry` is due.
     Hot(u8),
@@ -44,14 +52,49 @@ pub(crate) enum Seen {
     Unknown,
 }
 
+/// What the policy asks of umem.
+pub(crate) trait Shadows {
+    /// Backing (address, bytes left) of title address `a` (`TitleMemory::backing`).
+    fn backing(&self, a: u64) -> Option<(u64, u64)>;
+    /// Copies the blocks of `ranges`; how many it copied (`shadow_promote`).
+    fn promote(&self, ranges: &[(usize, u64)]) -> u64;
+    /// Whether the block at title address `a` shows a copy now (`shadow_count`).
+    fn shows_copy(&self, a: u64) -> bool;
+    /// The copies umem holds (`Stats::shadow_blocks`).
+    fn held(&self) -> u64;
+}
+
+impl Shadows for crate::tmem::TitleMemory {
+    fn backing(&self, a: u64) -> Option<(u64, u64)> {
+        crate::tmem::TitleMemory::backing(self, a)
+    }
+
+    fn promote(&self, ranges: &[(usize, u64)]) -> u64 {
+        self.m.shadow_promote(ranges)
+    }
+
+    fn shows_copy(&self, a: u64) -> bool {
+        self.m.shadow_count(a as usize, PAGE).0 != 0
+    }
+
+    fn held(&self) -> u64 {
+        self.m.stats().shadow_blocks
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Policy {
     /// By block number (title address / 64 KiB).
     blocks: HashMap<u64, St>,
     /// Blocks the GPU writes, with what first wrote them (`WHY`).
     wet: HashMap<u64, u8>,
+    /// Backing blocks (backing address / 64 KiB) the GPU writes through some address: no address
+    /// showing them gets a copy.
+    wet_backing: HashSet<u64>,
     /// Watching blocks in the order their guards were asked for.
     due: VecDeque<(Instant, u64)>,
+    /// [`carry`]: blocks told written since their guard was asked for, in that order.
+    armed: VecDeque<u64>,
     retry: BTreeSet<(Instant, u64)>,
     /// Backing block (the same for every view of a page) -> the block watched for it.
     by_backing: HashMap<u64, u64>,
@@ -63,6 +106,8 @@ pub(crate) struct Policy {
     last_line: Option<Instant>,
     /// Blocks in `wet` by what first wrote them (`WHY`).
     wet_why: [u64; 6],
+    /// (on, carry) in place of `VKB_VRAM_COPY` (tests).
+    mode: Option<(bool, bool)>,
     pub(crate) copied: u64,
     pub(crate) let_go: u64,
     /// Copies made equal to written host pages, and the calls that did it (`carry`).
@@ -100,26 +145,62 @@ fn blocks_of(addr: u64, len: u64) -> std::ops::Range<u64> {
 impl Policy {
     pub(crate) const WHY: [&'static str; 6] = ["unordered views", "copies", "readbacks, queries, labels", "textures in place", "buffers made for unordered access", "textures the GPU writes"];
 
+    fn on(&self) -> bool {
+        self.mode.map_or_else(on, |m| m.0)
+    }
+
+    fn carry(&self) -> bool {
+        self.mode.map_or_else(carry, |m| m.1)
+    }
+
     /// What the policy holds for block `b` (title address / 64 KiB), for `VKB_OP_MEM` (opmem.rs).
     pub(crate) fn seen(&self, b: u64) -> Seen {
         if let Some(&why) = self.wet.get(&b) {
             return Seen::Wet(why as usize);
         }
         match self.blocks.get(&b) {
-            Some(St::Watching(..)) => Seen::Watching,
+            Some(St::Watching(..) | St::Armed(_)) => Seen::Watching,
             Some(St::Copied(_)) => Seen::Copied,
             Some(St::Hot(_)) => Seen::Hot,
             None => Seen::Unknown,
         }
     }
 
+    /// Whether the pages block `b` shows are written by the GPU through some address.
+    fn backing_wet(&self, b: u64, backing: &dyn Fn(u64) -> Option<(u64, u64)>) -> bool {
+        !self.wet_backing.is_empty() && backing(b * PAGE).is_some_and(|(x, _)| self.wet_backing.contains(&(x / PAGE)))
+    }
+
     fn watch(&mut self, b: u64, heat: u8, now: Instant, backing: &dyn Fn(u64) -> Option<(u64, u64)>) {
         self.blocks.insert(b, St::Watching(now, heat));
-        self.due.push_back((now, b));
-        self.out.push((b * PAGE, PAGE));
+        if self.carry() {
+            self.out.push((b * PAGE, PAGE | REPORT));
+        } else {
+            self.due.push_back((now, b));
+            self.out.push((b * PAGE, PAGE));
+        }
         if let Some((back, _)) = backing(b * PAGE) {
             self.by_backing.insert(back / PAGE, b);
         }
+    }
+
+    /// Block `b` is no candidate any more: its guard is let go (a copy it has is umem's to drop).
+    fn forget(&mut self, b: u64) {
+        match self.blocks.remove(&b) {
+            Some(St::Copied(_)) => {
+                self.out.push((b * PAGE, PAGE | UNGUARD));
+                self.let_go += 1;
+            }
+            Some(St::Watching(..) | St::Armed(_)) => self.out.push((b * PAGE, PAGE | UNGUARD)),
+            Some(St::Hot(_)) | None => {}
+        }
+    }
+
+    /// Block `b` was written or could not be copied: its guard goes, and it is watched again later.
+    fn cool(&mut self, b: u64, heat: u8, now: Instant) {
+        self.blocks.insert(b, St::Hot(heat));
+        self.out.push((b * PAGE, PAGE | UNGUARD));
+        self.retry.insert((now + COOL * (1 << heat.min(HEAT_MAX)), b));
     }
 
     /// The GPU reads `[addr, addr + len)` of title memory.
@@ -127,39 +208,50 @@ impl Policy {
         if self.seen.len() > 1 << 20 {
             self.seen.clear();
         }
-        if !on() || len == 0 || !self.seen.insert((addr, len)) {
+        if !self.on() || len == 0 || !self.seen.insert((addr, len)) {
             return;
         }
         let now = Instant::now();
         for b in blocks_of(addr, len) {
-            if !self.wet.contains_key(&b) && !self.blocks.contains_key(&b) {
+            if !self.wet.contains_key(&b) && !self.blocks.contains_key(&b) && !self.backing_wet(b, backing) {
                 self.watch(b, 0, now, backing);
             }
         }
     }
 
     /// The GPU writes `[addr, addr + len)` of title memory, now or later. Returns the ranges whose
-    /// copies go (for `umem::Memory::shadow_demote`).
+    /// copies go (for `umem::Memory::shadow_demote`, which finds a block's copy by its pages, at
+    /// whatever address it is bound): every block the policy did not know as GPU-written, by its
+    /// address or by its pages, until now. A block it knew either way has had its copy dropped then,
+    /// and none made since: no address of GPU-written pages gets one.
     #[must_use]
-    pub(crate) fn gpu_writes(&mut self, addr: u64, len: u64, why: usize) -> Vec<(usize, u64)> {
+    pub(crate) fn gpu_writes(&mut self, addr: u64, len: u64, why: usize, backing: &dyn Fn(u64) -> Option<(u64, u64)>) -> Vec<(usize, u64)> {
         let mut gone = Vec::new();
-        if !on() {
+        if !self.on() {
             return gone;
         }
         for b in blocks_of(addr, len) {
-            if self.wet.contains_key(&b) {
-                continue;
+            let mut new = false;
+            if let std::collections::hash_map::Entry::Vacant(e) = self.wet.entry(b) {
+                e.insert(why as u8);
+                self.wet_why[why] += 1;
+                self.forget(b);
+                new = true;
             }
-            self.wet.insert(b, why as u8);
-            self.wet_why[why] += 1;
-            match self.blocks.remove(&b) {
-                Some(St::Copied(_)) => {
-                    gone.push(((b * PAGE) as usize, PAGE));
-                    self.out.push((b * PAGE, PAGE | UNGUARD));
-                    self.let_go += 1;
+            if let Some((x, _)) = backing(b * PAGE)
+                && self.wet_backing.insert(x / PAGE)
+            {
+                new = true;
+                // The block watched for these pages at another address.
+                if let Some(o) = self.by_backing.remove(&(x / PAGE)) {
+                    self.forget(o);
                 }
-                Some(St::Watching(..)) => self.out.push((b * PAGE, PAGE | UNGUARD)),
-                Some(St::Hot(_)) | None => {}
+            }
+            if new {
+                match gone.last_mut() {
+                    Some(l) if l.0 as u64 + l.1 == b * PAGE => l.1 += PAGE,
+                    _ => gone.push(((b * PAGE) as usize, PAGE)),
+                }
             }
         }
         gone
@@ -173,35 +265,57 @@ impl Policy {
         let now = Instant::now();
         for &(addr, len) in ranges {
             for b in blocks_of(addr, len) {
-                let b = if self.blocks.contains_key(&b) {
-                    b
-                } else {
-                    match backing(b * PAGE).and_then(|(back, _)| self.by_backing.get(&(back / PAGE))) {
-                        Some(&o) => o,
-                        None => continue,
-                    }
-                };
+                let Some(b) = self.watched(b, backing) else { continue };
                 let heat = match self.blocks.get(&b) {
-                    Some(St::Watching(_, h)) => *h,
+                    Some(St::Watching(_, h) | St::Armed(h)) => *h,
                     Some(St::Copied(h)) => {
                         self.let_go += 1;
                         *h
                     }
                     Some(St::Hot(_)) | None => continue,
                 };
-                self.blocks.insert(b, St::Hot(heat));
-                self.out.push((b * PAGE, PAGE | UNGUARD));
-                self.retry.insert((now + COOL * (1 << heat.min(HEAT_MAX)), b));
+                self.cool(b, heat, now);
             }
         }
     }
 
-    /// Watches the cooled blocks again and copies the quiet ones (`promote`: umem's
-    /// `shadow_promote`, the blocks it copied). Sends the guard requests.
-    pub(crate) fn tick(&mut self, promote: &dyn Fn(&[(usize, u64)]) -> u64, backing: &dyn Fn(u64) -> Option<(u64, u64)>) -> Option<String> {
-        if !on() {
+    /// [`carry`]: the PE side reports `ranges` written. A watched block among them has its guard up
+    /// (the report comes after the request, `texwatch::REPORT`) and is copied at the next tick.
+    ///
+    /// A report the PE side made before it took the request (a write ahead of it, still on its way
+    /// here) arms the block too early; the report its guard brings follows and makes the copy
+    /// equal to the host pages again (`shadow_refresh`), before any list submitted after the
+    /// guard went up runs.
+    pub(crate) fn armed(&mut self, ranges: &[(u64, u64)], backing: &dyn Fn(u64) -> Option<(u64, u64)>) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        for &(addr, len) in ranges {
+            for b in blocks_of(addr, len) {
+                let Some(b) = self.watched(b, backing) else { continue };
+                if let Some(&St::Watching(_, h)) = self.blocks.get(&b) {
+                    self.blocks.insert(b, St::Armed(h));
+                    self.armed.push_back(b);
+                }
+            }
+        }
+    }
+
+    /// The block the policy holds for block `b`: itself, or the one watched for its pages.
+    fn watched(&self, b: u64, backing: &dyn Fn(u64) -> Option<(u64, u64)>) -> Option<u64> {
+        if self.blocks.contains_key(&b) {
+            return Some(b);
+        }
+        backing(b * PAGE).and_then(|(back, _)| self.by_backing.get(&(back / PAGE))).copied()
+    }
+
+    /// Watches the cooled blocks again and copies the quiet ones (or, with [`carry`], the armed
+    /// ones). Sends the guard requests.
+    pub(crate) fn tick(&mut self, m: &dyn Shadows) -> Option<String> {
+        if !self.on() {
             return None;
         }
+        let backing = |a: u64| m.backing(a);
         let now = Instant::now();
         while let Some(&(t, b)) = self.retry.first() {
             if t > now {
@@ -209,24 +323,41 @@ impl Policy {
             }
             self.retry.pop_first();
             if let Some(St::Hot(h)) = self.blocks.get(&b).copied() {
-                self.watch(b, (h + 1).min(HEAT_MAX), now, backing);
+                self.watch(b, (h + 1).min(HEAT_MAX), now, &backing);
             }
         }
         if self.full.is_none_or(|t| now.duration_since(t) > Duration::from_secs(5)) {
             self.full = None;
             let mut take: Vec<(u64, u8)> = Vec::new();
-            while take.len() < PER_TICK {
-                let Some(&(t, b)) = self.due.front() else { break };
-                if now.duration_since(t) < if carry() { QUIET / 8 } else { QUIET } {
-                    break;
-                }
-                self.due.pop_front();
-                if let Some(St::Watching(since, h)) = self.blocks.get(&b).copied() {
-                    if since == t {
+            if self.carry() {
+                while take.len() < PER_TICK {
+                    let Some(b) = self.armed.pop_front() else { break };
+                    if let Some(St::Armed(h)) = self.blocks.get(&b).copied() {
                         take.push((b, h));
                     }
                 }
+            } else {
+                while take.len() < PER_TICK {
+                    let Some(&(t, b)) = self.due.front() else { break };
+                    if now.duration_since(t) < QUIET {
+                        break;
+                    }
+                    self.due.pop_front();
+                    if let Some(St::Watching(since, h)) = self.blocks.get(&b).copied() {
+                        if since == t {
+                            take.push((b, h));
+                        }
+                    }
+                }
             }
+            // Pages the GPU began to write through another address since the block was watched.
+            take.retain(|&(b, _)| {
+                let wet = self.backing_wet(b, &backing);
+                if wet {
+                    self.forget(b);
+                }
+                !wet
+            });
             if !take.is_empty() {
                 take.sort_unstable();
                 let mut ranges: Vec<(usize, u64)> = Vec::new();
@@ -236,18 +367,27 @@ impl Policy {
                         _ => ranges.push(((b * PAGE) as usize, PAGE)),
                     }
                 }
-                let n = promote(&ranges);
-                if n == 0 {
-                    // Nothing fits (or these cannot be copied): they stay watched, tried again later.
-                    self.full = Some(now);
-                    for &(b, h) in &take {
-                        self.blocks.insert(b, St::Watching(now, h));
-                        self.due.push_back((now, b));
-                    }
-                } else {
-                    self.copied += n;
-                    for &(b, h) in &take {
+                let n = m.promote(&ranges);
+                self.copied += n;
+                // Every block got its own copy, or umem is asked which show one.
+                let all = n as usize == take.len();
+                for &(b, h) in &take {
+                    if all || m.shows_copy(b * PAGE) {
                         self.blocks.insert(b, St::Copied(h));
+                    } else if n == 0 {
+                        // Nothing fits (or these cannot be copied): they stay watched, tried again later.
+                        self.full = Some(now);
+                        if self.carry() {
+                            self.blocks.insert(b, St::Armed(h));
+                            self.armed.push_back(b);
+                        } else {
+                            self.blocks.insert(b, St::Watching(now, h));
+                            self.due.push_back((now, b));
+                        }
+                    } else {
+                        // Not copied while others were (not a whole block at its address, or not
+                        // bindable): watched again later, twice as late each time.
+                        self.cool(b, h, now);
                     }
                 }
             }
@@ -260,13 +400,13 @@ impl Policy {
             let (mut w, mut c, mut h) = (0u64, 0u64, 0u64);
             for st in self.blocks.values() {
                 match st {
-                    St::Watching(..) => w += 1,
+                    St::Watching(..) | St::Armed(_) => w += 1,
                     St::Copied(_) => c += 1,
                     St::Hot(_) => h += 1,
                 }
             }
-            return Some(format!("vram copies: blocks copied {c} ({} MB), watched {w}, written lately {h}, GPU-written {} ({}); copies made {} let go {} refreshed {} in {} calls",
-                c * PAGE >> 20, self.wet.len(), Self::WHY.iter().zip(self.wet_why).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", "), self.copied, self.let_go, self.refreshed[0], self.refreshed[1]));
+            return Some(format!("vram copies: blocks copied {c} ({} MB; umem holds {}), watched {w}, written lately {h}, GPU-written {} ({}), pages GPU-written {}; copies made {} let go {} refreshed {} in {} calls",
+                c * PAGE >> 20, m.held(), self.wet.len(), Self::WHY.iter().zip(self.wet_why).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", "), self.wet_backing.len(), self.copied, self.let_go, self.refreshed[0], self.refreshed[1]));
         }
         None
     }
@@ -283,10 +423,21 @@ impl crate::VulkanBackend {
         if study() && why == 1 {
             return self.vc_reads(addr, len);
         }
-        let gone = self.vc.gpu_writes(addr, len, why);
-        if let (false, Some(t)) = (gone.is_empty(), self.tm.as_ref()) {
+        let tm = self.tm.as_ref();
+        let gone = self.vc.gpu_writes(addr, len, why, &|a| tm.and_then(|t| t.backing(a)));
+        if let (false, Some(t)) = (gone.is_empty(), tm) {
             t.m.shadow_demote(&gone);
         }
+    }
+
+    /// The title address of root view `slot` (`listrec`'s `root_view`); an unordered one (`kind`
+    /// 'u') is a GPU write of its block. Its length is not known here: the block it begins in.
+    pub(crate) fn root_view_seen(&mut self, stage: frame::backend::Stage, kind: char, slot: u32) -> Option<u64> {
+        let a = self.rec.root_view(stage, slot);
+        if let (Some(a), 'u') = (a, kind) {
+            self.vc_gpu_writes(a, 1, 0);
+        }
+        a
     }
 
     /// A resource of the title's at `addr`: a buffer the GPU does not write is read by it; what it
@@ -308,6 +459,7 @@ impl crate::VulkanBackend {
                 self.vc.refreshed[0] += n;
                 self.vc.refreshed[1] += 1;
             }
+            self.vc.armed(ranges, &|a| t.backing(a));
             return;
         }
         t.m.shadow_demote(&r);
@@ -317,6 +469,116 @@ impl crate::VulkanBackend {
     /// A line for the log every few seconds.
     pub(crate) fn vc_tick(&mut self) -> Option<String> {
         let t = self.tm.as_ref()?;
-        self.vc.tick(&|r| t.m.shadow_promote(r), &|a| t.backing(a))
+        self.vc.tick(t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// umem as the policy sees it: title block -> backing block; the blocks that show a copy.
+    #[derive(Default)]
+    struct Fake {
+        backing: HashMap<u64, u64>,
+        /// What `promote` answers, and the ranges it was asked for.
+        copies: u64,
+        asked: RefCell<Vec<(usize, u64)>>,
+        shown: HashSet<u64>,
+    }
+
+    impl Shadows for Fake {
+        fn backing(&self, a: u64) -> Option<(u64, u64)> {
+            self.backing.get(&(a / PAGE)).map(|&x| (x * PAGE + a % PAGE, PAGE - a % PAGE))
+        }
+
+        fn promote(&self, ranges: &[(usize, u64)]) -> u64 {
+            self.asked.borrow_mut().extend_from_slice(ranges);
+            self.copies
+        }
+
+        fn shows_copy(&self, a: u64) -> bool {
+            self.shown.contains(&(a / PAGE))
+        }
+
+        fn held(&self) -> u64 {
+            self.shown.len() as u64
+        }
+    }
+
+    fn policy(carry: bool) -> Policy {
+        Policy { mode: Some((true, carry)), ..Policy::default() }
+    }
+
+    /// Two addresses showing the same pages (blocks 0x10 and 0x20, backing block 7).
+    fn aliased() -> Fake {
+        Fake { backing: [(0x10, 7), (0x20, 7)].into_iter().collect(), copies: 1, ..Fake::default() }
+    }
+
+    #[test]
+    fn pages_the_gpu_writes_through_one_address_get_no_copy_through_another() {
+        let f = aliased();
+        let mut p = policy(true);
+        p.reads(0x10 * PAGE, PAGE, &|a| f.backing(a));
+        assert!(matches!(p.seen(0x10), Seen::Watching));
+        let gone = p.gpu_writes(0x20 * PAGE, PAGE, 0, &|a| f.backing(a));
+        assert_eq!(gone, vec![((0x20 * PAGE) as usize, PAGE)], "umem drops the copy of the pages");
+        assert!(matches!(p.seen(0x10), Seen::Unknown), "the watch through the other address goes");
+        assert!(p.out.contains(&(0x10 * PAGE, PAGE | UNGUARD)));
+        // Read again through the other address (another view range): not watched.
+        p.reads(0x10 * PAGE, 2 * PAGE - 1, &|a| f.backing(a));
+        assert!(matches!(p.seen(0x10), Seen::Unknown));
+        // Known GPU-written by address and by pages: nothing more to drop.
+        assert!(p.gpu_writes(0x20 * PAGE, PAGE, 0, &|a| f.backing(a)).is_empty());
+    }
+
+    #[test]
+    fn a_block_whose_pages_became_gpu_written_after_it_was_armed_is_not_copied() {
+        let f = Fake { backing: [(0x10, 7)].into_iter().collect(), copies: 1, ..Fake::default() };
+        let mut p = policy(true);
+        p.reads(0x10 * PAGE, PAGE, &|a| f.backing(a));
+        p.armed(&[(0x10 * PAGE, PAGE)], &|a| f.backing(a));
+        // The pages now show at 0x20 as well, which the GPU writes.
+        let g = Fake { backing: [(0x10, 7), (0x20, 7)].into_iter().collect(), ..Fake::default() };
+        p.by_backing.clear();
+        let _ = p.gpu_writes(0x20 * PAGE, PAGE, 0, &|a| g.backing(a));
+        p.tick(&f);
+        assert!(f.asked.borrow().is_empty(), "{:x?}", f.asked.borrow());
+        assert!(matches!(p.seen(0x10), Seen::Unknown));
+    }
+
+    #[test]
+    fn carried_blocks_are_copied_only_after_a_report_that_follows_their_guard_request() {
+        let mut f = Fake { copies: 1, ..Fake::default() };
+        f.shown.insert(0x10);
+        let mut p = policy(true);
+        p.reads(0x10 * PAGE, PAGE, &|_| None);
+        assert_eq!(p.out, vec![(0x10 * PAGE, PAGE | REPORT)], "the guard is asked for with a report");
+        p.tick(&f);
+        assert!(f.asked.borrow().is_empty(), "no report yet: not copied");
+        p.armed(&[(0x10 * PAGE + 0x100, 4)], &|_| None);
+        p.tick(&f);
+        assert_eq!(*f.asked.borrow(), vec![((0x10 * PAGE) as usize, PAGE)]);
+        assert!(matches!(p.seen(0x10), Seen::Copied));
+    }
+
+    #[test]
+    fn plain_guard_requests_ask_for_no_report() {
+        let mut p = policy(false);
+        p.reads(0x10 * PAGE, PAGE, &|_| None);
+        assert_eq!(p.out, vec![(0x10 * PAGE, PAGE)]);
+    }
+
+    #[test]
+    fn only_the_blocks_umem_copied_are_held_as_copied() {
+        let mut f = Fake { copies: 1, ..Fake::default() };
+        f.shown.insert(0x10);
+        let mut p = policy(true);
+        p.reads(0x10 * PAGE, 2 * PAGE, &|_| None);
+        p.armed(&[(0x10 * PAGE, 2 * PAGE)], &|_| None);
+        p.tick(&f);
+        assert!(matches!(p.seen(0x10), Seen::Copied));
+        assert!(matches!(p.seen(0x11), Seen::Hot), "not copied: watched again later");
     }
 }

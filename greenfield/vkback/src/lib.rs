@@ -2314,7 +2314,7 @@ impl VulkanBackend {
         for (i, (c, slot)) in tr.roots.iter().enumerate() {
             let va = match (*c, *slot) {
                 ('s', 255) => self.strides.as_ref().map(|b| b.addr),
-                _ => match self.rec.root_view(stage, *slot) {
+                _ => match self.root_view_seen(stage, *c, *slot) {
                     Some(a) => match self.tm.as_ref().and_then(|t| t.device_address(a)) {
                         Some(d) => Some(d),
                         None => {
