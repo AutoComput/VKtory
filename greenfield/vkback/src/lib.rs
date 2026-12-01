@@ -975,7 +975,7 @@ impl VulkanBackend {
         // Device-local: entries are written in command order through the staging copies (a CPU write would race recorded ops).
         let st = self.d.buffer(SLOT_STRIDES_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC, false)?;
         self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, st.buf, 0, vk::WHOLE_SIZE, 0) })?;
-        let scratch = self.d.buffer(SCRATCH_SLOTS * 32, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER, true)?;
+        let scratch = { let u = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER; self.d.buffer_bar(SCRATCH_SLOTS * 32, u).or_else(|_| self.d.buffer(SCRATCH_SLOTS * 32, u, true))? }; // VRAM where the CPU can map it: the GPU reads every indirect record from here
         self.scratch = Some(scratch);
         unsafe {
             let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/clamp.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
