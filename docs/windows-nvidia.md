@@ -8,10 +8,11 @@ Measured on: RTX 5070 Ti (16 GB), driver 621.40, Windows 11, 24 threads, 64 GB R
 ## State
 
 - The title boots, plays its intro at 30 fps and reaches the world.
-- The world shows a picture: HUD, characters, lights, fog. Lighting is wrong (unlit silhouettes, haze):
-  the ray-tracing structure builder is off in these runs and some wave64 compute programs have no exact
-  32-lane form yet.
-- World frame: 0.85-0.95 s (about 1.1 fps), nearly all of it GPU time; recording takes 0.10-0.16 s.
+- The world shows a picture: HUD, characters, textured surfaces, lamps, fog. Rooms are too dark: the
+  ray-tracing structure builder is off in these runs.
+- World frame: 1.0-1.1 s (about 1 fps) with the wave64 compute programs in their exact 32-lane forms;
+  0.7 s before them (the programs then ran half their lanes). Nearly all of it is GPU time; recording
+  takes 0.10-0.15 s.
 
 ## Building and running
 
@@ -70,13 +71,12 @@ Both `VICTORY_HOST_MAX_WAVE` and `VKB_CBV_SSBO` are set by `play.ps1`.
 
 | Part | Time | |
 |---|---|---|
-| Compute dispatches | ~545 ms | 2,800 dispatches, spread over many programs |
-| Epoch prologues | ~440 ms | 11,000 a frame at ~38 us: barrier, descriptor copies, one clamp dispatch per ExecuteIndirect record, barrier (sync.rs `close_epoch`) |
-| Draws | ~64 ms | 3,900 draws |
+| Compute dispatches | ~577 ms | 2,900 dispatches; the longest: 5cf00dc3 115 ms (one dispatch), 269b802f 78 ms, cb6adcc6 55 ms, 3cf39f44 45 ms |
+| Barriers and descriptor copies | ~306 ms | 15,700 a frame at ~20 us |
+| Draws | ~90 ms | 6,300 draws |
 
 ## Open
 
-- Exact 32-lane forms for the wave64 compute programs the translator refuses ("wave-wide branches in a
-  thread group of several console waves").
+- Five compute programs keep per-lane branches (e4a9f58e, 2da4beb3, aab1b3c7, 52ab310c, 0ae69044).
 - The cost of an epoch prologue on this device.
 - The structure builder on this device (lighting without it is wrong).
