@@ -8,17 +8,23 @@ Measured on: RTX 5070 Ti (16 GB), driver 621.40, Windows 11, 24 threads, 64 GB R
 ## State
 
 - The title boots, plays its intro at 30 fps and reaches the world.
-- The world shows a picture: HUD, characters, textured surfaces, lamps, fog. Rooms are too dark: the
-  ray-tracing structure builder is off in these runs.
-- World frame: 1.0-1.1 s (about 1 fps) with the wave64 compute programs in their exact 32-lane forms;
-  0.7 s before them (the programs then ran half their lanes). Nearly all of it is GPU time; recording
-  takes 0.10-0.15 s.
+- The world shows the right picture (lit rooms, textures, shadows, HUD) with the ray-tracing structure
+  builder on and the wave64 compute programs in their exact 32-lane forms.
+- World frame, Series X (3840x2160), nearly all of it GPU time (recording takes 0.08-0.15 s):
+
+  | Run | Frame | Picture |
+  |---|---|---|
+  | structure builder on | 1.9-2.0 s (0.5 fps) | right |
+  | `VKB_NO_RTBUILD=1` | 1.0-1.1 s (1 fps) | rooms too dark |
+
+- Series S (`-Console series-s`) loses the device about 10 s into the world: a shader reads an address
+  that is no memory (twice in two runs, at presents 1251 and 1274).
 
 ## Building and running
 
 ```powershell
 tools\build-tools.ps1        # once: glslc and dxil-probe under %LOCALAPPDATA%\victory
-scripts\play.ps1 -Tables <BCPack tables file> -More @{ VKB_PIPE_WAIT_MS = '50'; VKB_NO_RTBUILD = '1' }
+scripts\play.ps1 -Tables <BCPack tables file> -More @{ VKB_PIPE_WAIT_MS = '50' }
 ```
 
 `play.ps1` builds `victory.exe`, `vkback_unix.dll`, `vk-store`, `translate-dir` and `rect-gs` into
@@ -50,7 +56,7 @@ and `shot-markN.png` for every F9 (or `-Marks N`: one every N seconds once the w
 | `VICTORY_HOST_MAX_WAVE=32` | translator and dxil-probe: the card's waves have 32 lanes |
 | `VKB_CBV_SSBO=1` | constant views are storage buffers (vkback layout and dxil-probe) |
 | `VKB_PIPE_WAIT_MS=N` | a draw waits N ms for its pipeline, then is left out until it is made. The driver compiles a pipeline in about 5 s; with the default (60 s) a cold cache holds each frame once per pipeline |
-| `VKB_NO_RTBUILD=1` | the ray-tracing structure builder's pipelines are left out (three of its dispatches cost 0.3 s a frame here) |
+| `VKB_NO_RTBUILD=1` | the ray-tracing structure builder's pipelines are left out (they cost about 0.9 s a frame here; rooms are too dark without them) |
 | `UMEM_FAULT_LOG=1` | a line for each fault in title memory that umem's handler passes on, with the recent mapping changes around it |
 
 Both `VICTORY_HOST_MAX_WAVE` and `VKB_CBV_SSBO` are set by `play.ps1`.
@@ -69,14 +75,15 @@ Both `VICTORY_HOST_MAX_WAVE` and `VKB_CBV_SSBO` are set by `play.ps1`.
 
 `gpuprof`, one frame, serialised (the parts overlap in a normal frame):
 
-| Part | Time | |
-|---|---|---|
-| Compute dispatches | ~577 ms | 2,900 dispatches; the longest: 5cf00dc3 115 ms (one dispatch), 269b802f 78 ms, cb6adcc6 55 ms, 3cf39f44 45 ms |
-| Barriers and descriptor copies | ~306 ms | 15,700 a frame at ~20 us |
-| Draws | ~90 ms | 6,300 draws |
+| Part | Builder on | Builder off | |
+|---|---|---|---|
+| Compute dispatches | ~1574 ms | ~577 ms | 3,700 / 2,900 dispatches. Longest with the builder on: 3b90165a 285 ms (107 dispatches), c519f7a7 278 ms (one), cb6adcc6 118 ms, 5cf00dc3 118 ms, f22a76fc 109 ms, 269b802f 80 ms, 3cf39f44 77 ms |
+| Barriers and descriptor copies | ~590 ms | ~306 ms | 16,000 a frame |
+| Draws | ~89 ms | ~90 ms | 6,300 draws |
 
 ## Open
 
 - Five compute programs keep per-lane branches (e4a9f58e, 2da4beb3, aab1b3c7, 52ab310c, 0ae69044).
 - The cost of an epoch prologue on this device.
-- The structure builder on this device (lighting without it is wrong).
+- Why single dispatches take 0.1-0.3 s on this card (the GPU reports itself busy at a low power draw).
+- The Series S device loss.
