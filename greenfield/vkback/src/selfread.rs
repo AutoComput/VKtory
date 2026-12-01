@@ -36,10 +36,19 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VKB_FAULT_SITES").is_some_and(|v| v == "1"))
 }
 
+/// This thread's (minor, major) page faults so far.
+#[cfg(unix)]
 fn faults() -> (u64, u64) {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) };
     (ru.ru_minflt as u64, ru.ru_majflt as u64)
+}
+
+/// Windows keeps no per-thread fault counts (only a process-wide total without the minor/major
+/// split), so the fault columns stay zero there; the time and slow-call columns still count.
+#[cfg(windows)]
+fn faults() -> (u64, u64) {
+    (0, 0)
 }
 
 fn measured<R>(s: &Site, f: impl FnOnce() -> R) -> R {
@@ -137,6 +146,11 @@ fn read_self_inner(addr: u64, out: &mut [u8]) -> bool {
     if UMEM.get().is_some_and(|m| !m.cpu_read_ok(addr as usize, out.len() as u64, "vkback live read_self")) {
         return false;
     }
+    read_own(addr, out)
+}
+
+#[cfg(unix)]
+fn read_own(addr: u64, out: &mut [u8]) -> bool {
     let local = libc::iovec { iov_base: out.as_mut_ptr().cast(), iov_len: out.len() };
     let remote = libc::iovec { iov_base: addr as *mut libc::c_void, iov_len: out.len() };
     let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
@@ -146,6 +160,18 @@ fn read_self_inner(addr: u64, out: &mut [u8]) -> bool {
     // umem's own mappings (VRAM, write-combined GTT) are PFN mappings process_vm_readv refuses;
     // they are never read by the CPU here (0.02-0.16 GB/s): the GPU fills textures from them.
     false
+}
+
+/// ReadProcessMemory on this process: the kernel copies with its fault-safe copy and fails (never
+/// raises) when a page in the range is not readable. umem's views are sections, which it reads.
+#[cfg(windows)]
+fn read_own(addr: u64, out: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut n = 0usize;
+    // SAFETY: `out` has room for `out.len()` bytes; a bad source range makes the call fail.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), addr as *const _, out.as_mut_ptr().cast(), out.len(), &mut n) };
+    ok != 0 && n == out.len()
 }
 
 /// Reads a few bytes (a label, a fence value) at `addr` of this process, umem's mappings included:
@@ -183,13 +209,36 @@ fn peek_small_inner(addr: u64, out: &mut [u8]) -> bool {
     p.as_ref().is_some_and(|p| p.peek(addr, out))
 }
 
+/// Fault-safe reads of this process's memory ([`peek_small`] has one behind a lock; a diagnostic
+/// thread that reads a lot takes its own, so it never holds the renderer's up). On Windows it holds
+/// nothing: each read is a ReadProcessMemory on this process ([`read_own`]).
+#[cfg(windows)]
+pub(crate) struct Peeker;
+
+#[cfg(windows)]
+impl Peeker {
+    pub(crate) fn new() -> Option<Peeker> {
+        Some(Peeker)
+    }
+
+    /// Reads `out.len()` bytes (at most 32 KiB) at `addr`; false when any of it is not mapped.
+    pub(crate) fn peek(&self, addr: u64, out: &mut [u8]) -> bool {
+        if addr == 0 || out.is_empty() || out.len() > 32768 {
+            return false;
+        }
+        read_own(addr, out)
+    }
+}
+
 /// A pipe for fault-safe reads of this process's memory ([`peek_small`] has one behind a lock; a
 /// diagnostic thread that reads a lot takes its own, so it never holds the renderer's up).
+#[cfg(unix)]
 pub(crate) struct Peeker {
     r: i32,
     w: i32,
 }
 
+#[cfg(unix)]
 impl Peeker {
     pub(crate) fn new() -> Option<Peeker> {
         let mut fds = [0i32; 2];
@@ -246,6 +295,7 @@ impl Peeker {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Peeker {
     fn drop(&mut self) {
         // SAFETY: the descriptors are this pipe's own.
@@ -290,6 +340,7 @@ mod tests {
     /// A range readable only at its start is written into the pipe in part; those bytes must not
     /// stay there (they filled the pipe, and every later peek of the run failed).
     #[test]
+    #[cfg(unix)]
     fn a_peek_that_ends_in_unmapped_memory_leaves_the_pipe_empty() {
         const PAGE: usize = 4096;
         // SAFETY: an anonymous mapping of our own, its second half unmapped again.

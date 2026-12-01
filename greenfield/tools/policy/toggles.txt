@@ -55,6 +55,7 @@ VKB_PEEK               debug
 VKB_POOL_TRIM_MS       debug runtime  command pool trim interval in ms; 0 = every retire (stress repro of the m2 device loss, residency.rs)
 VKB_DBUF0_SENTINEL     debug  1 = keep the old resource descriptor buffer after the move to BAR, storage bindings -> a canary checked once a second (m2 device-loss test, desccheck.rs)
 VKB_REC_THREADS        tune runtime   threads that record taped lists into Vulkan; 1 = every command on the renderer (tape.rs)
+VKB_PIPE_WAIT_MS       tune   how long a draw waits for its pipeline before it is left out (default 60000; short: frames keep coming on a cold cache, pipewait.rs)
 VKB_PIPE_THREADS       tune   pipeline workers during play (default 3; all cores but two while waiting or warming, pipejob.rs)
 VKB_PREAPPLY           debug  vk-replay
 VKB_PRESENT_CALL       ab     present target from Present, not from the barrier hint
@@ -111,6 +112,7 @@ OUT_DIR                          external  cargo: where build.rs puts the compil
 GLSLC                            path      vkback build.rs: the glslc to compile shaders/*.comp with (default glslc on PATH)
 ENABLE_VULKAN_RENDERDOC_CAPTURE  external  RenderDoc: pipeline cache off
 HOME                             external
+LOCALAPPDATA                     external  Windows: the data folder (shaderstore `data_home`) and the pipeline cache
 MESA_VK_TRACE                    external  pipeline cache off under a trace
 XDG_CACHE_HOME                   external
 

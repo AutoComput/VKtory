@@ -3,7 +3,11 @@
 // usage: dxil-probe in.dxil out.spv --user-dwords N --root c:SLOT,s:SLOT,u:SLOT,... [--vkmm] [--ssbo-roots]
 #include "dxil_spirv_c.h"
 #include <cstdint>
+#ifdef _WIN32
+#include <process.h> // _exit
+#else
 #include <unistd.h>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -172,7 +176,10 @@ int main(int argc, char **argv) {
 		OPT(dxil_spv_option_typed_uav_read_without_format, {DXIL_SPV_OPTION_TYPED_UAV_READ_WITHOUT_FORMAT}, DXIL_SPV_TRUE);
 		OPT(dxil_spv_option_scalar_block_layout, {DXIL_SPV_OPTION_SCALAR_BLOCK_LAYOUT}, DXIL_SPV_TRUE, DXIL_SPV_TRUE);
 		OPT(dxil_spv_option_barycentric_khr, {DXIL_SPV_OPTION_BARYCENTRIC_KHR}, DXIL_SPV_TRUE);
-		OPT(dxil_spv_option_subgroup_properties, {DXIL_SPV_OPTION_SUBGROUP_PROPERTIES}, 32, 64);
+		// The device's subgroup sizes: 32 to 64 lanes, or 32 alone on a card that runs no more
+		// (VICTORY_HOST_MAX_WAVE=32, as the translator is told).
+		const char *max_wave = getenv("VICTORY_HOST_MAX_WAVE");
+		OPT(dxil_spv_option_subgroup_properties, {DXIL_SPV_OPTION_SUBGROUP_PROPERTIES}, 32, (max_wave && !strcmp(max_wave, "32")) ? 32u : 64u);
 		OPT(dxil_spv_option_compute_shader_derivatives, {DXIL_SPV_OPTION_COMPUTE_SHADER_DERIVATIVES}, DXIL_SPV_FALSE, DXIL_SPV_TRUE);
 		OPT(dxil_spv_option_denorm_preserve_support, {DXIL_SPV_OPTION_DENORM_PRESERVE_SUPPORT}, DXIL_SPV_TRUE, DXIL_SPV_TRUE);
 		OPT(dxil_spv_option_quad_control_reconvergence, {DXIL_SPV_OPTION_QUAD_CONTROL_RECONVERGENCE}, DXIL_SPV_TRUE, DXIL_SPV_TRUE, DXIL_SPV_FALSE);

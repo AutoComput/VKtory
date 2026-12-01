@@ -148,9 +148,7 @@ impl Rec {
         use std::fmt::Write;
         // The renderer thread's own CPU time (one clock read; every other thread's is sampled from
         // outside, greenfield/tools/frec/schedsamp.py).
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-        let cpu = ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000;
+        let cpu = umem::os::thread_cpu_ns() / 1000;
         let mut line = format!("{n} busy={} rcpu={}", busy_us.saturating_sub(self.last_busy), cpu.saturating_sub(self.last_cpu));
         self.last_busy = busy_us;
         self.last_cpu = cpu;

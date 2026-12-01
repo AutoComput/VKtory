@@ -250,7 +250,7 @@ pub extern "system" fn XMemVirtualAlloc(
 /// read-write still change it (and split the host mapping: such memory is
 /// not put in place).
 fn commit_whole() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| on_wine() && (super::umem::enabled() || std::env::var("VICTORY_INPLACE_COMMIT").is_ok_and(|v| v.trim() == "1")));
+    static ON: LazyLock<bool> = LazyLock::new(|| super::umem::enabled() || (on_wine() && std::env::var("VICTORY_INPLACE_COMMIT").is_ok_and(|v| v.trim() == "1")));
     *ON
 }
 
@@ -2250,6 +2250,21 @@ fn show_pool(base: usize, len: usize, offset: u64) -> bool {
         victory_gpu::title_gpu_only_mapped(base, len, true);
         return true;
     }
+    if !on_wine() {
+        // On Windows umem maps views of its own sections over the placeholder (cut out of the one
+        // it is in first, failing harmlessly when it is the whole of it): nothing is readable there
+        // before umem's pages are, and nothing of ours has to stand in.
+        // SAFETY: acts only on a placeholder.
+        unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+        super::viewspace::shown(base, len, offset);
+        if !super::umem::pool_show(offset, len, base) {
+            tracing::warn!(address = format_args!("{base:#x}"), len, "pool pages not shown");
+            super::umem::pool_hide(base, len);
+            return false;
+        }
+        victory_gpu::title_umem_mapped(base, len, true);
+        return true;
+    }
     // SAFETY: splits the placeholder around the range (failing harmlessly
     // when the range is the whole placeholder), then replaces it; both act
     // only on placeholders.
@@ -2305,6 +2320,10 @@ fn hide(at: usize, len: usize, pool: bool) -> bool {
         victory_gpu::title_umem_mapped(at, len, false);
         super::viewspace::hidden(at, len);
         super::umem::pool_hide(at, len);
+        if !on_wine() {
+            // umem's views went back to one placeholder ([`show_pool`]).
+            return true;
+        }
         // SAFETY: a commit of ours over a placeholder; it becomes one again.
         return unsafe { VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) } != 0;
     }

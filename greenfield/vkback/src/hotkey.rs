@@ -99,6 +99,17 @@ pub fn mark_line(present: u64, frame_started: std::time::Instant, rdc: bool) -> 
 }
 
 /// The wall clock as local `HH:MM:SS.mmm` (what the user sees on the desktop clock).
+#[cfg(windows)]
+pub fn wall_clock() -> String {
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    // SAFETY: GetLocalTime writes only into `t`.
+    let mut t = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut t) };
+    format!("{:02}:{:02}:{:02}.{:03}", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds)
+}
+
+/// The wall clock as local `HH:MM:SS.mmm` (what the user sees on the desktop clock).
+#[cfg(unix)]
 pub fn wall_clock() -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let t = now.as_secs() as libc::time_t;

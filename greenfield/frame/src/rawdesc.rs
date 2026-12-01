@@ -8,7 +8,6 @@ use crate::snapshot::{self, SparseMemory};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 use vicrec::event::{Parsed, Reader};
 
 /// A slot's 32 bytes at the time of a read.
@@ -51,7 +50,7 @@ pub fn collect(scan: &Scan, heap: (u64, u64), want: impl Fn(usize) -> bool) -> i
                 if addr < hi && addr + u64::from(len) > lo {
                     if let Some(f) = &same {
                         buf.resize(len as usize, 0);
-                        if f.read_exact_at(&mut buf, offset).is_ok() {
+                        if vicrec::restore::read_exact_at(f, &mut buf, offset).is_ok() {
                             mem.write(addr, &buf);
                         }
                     }

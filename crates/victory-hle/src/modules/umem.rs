@@ -52,18 +52,6 @@ use codes::{
 
 const MIB: u64 = 1 << 20;
 
-#[link(name = "ntdll", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn NtQueryVirtualMemory(process: *mut c_void, at: *const c_void, class: u32, out: *mut c_void, len: usize, returned: *mut usize) -> i32;
-}
-
-#[repr(C)]
-struct UnicodeString {
-    length: u16,
-    max: u16,
-    buffer: *const u16,
-}
-
 struct Client {
     dispatch: unsafe extern "system" fn(u64, u32, *mut c_void) -> i32,
     funcs: u64,
@@ -92,11 +80,9 @@ fn mine() -> MutexGuard<'static, BTreeMap<usize, Mine>> {
     M.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether title GPU memory is umem's: always under Wine (vkback renders from it; `VICTORY_UMEM=1`
-/// was set by every run and removed, cleanup 2026-11-29).
+/// Whether title GPU memory is umem's: always (vkback renders from it), under Wine and on Windows.
 pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(super::xmem::on_wine)
+    true
 }
 
 
@@ -130,30 +116,19 @@ fn client() -> Option<&'static Client> {
 const TITLE_VRAM_MAX: u64 = 3584 * MIB;
 
 fn load() -> Option<Client> {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let so = std::env::var("VICTORY_UMEM_SO").unwrap_or_else(|_| "/tmp/libumem_unix.so".into());
-    // "/a/b.so" -> "\??\Z:\a\b.so"
-    let name: Vec<u16> = format!("\\??\\Z:{}", so.replace('/', "\\")).encode_utf16().collect();
-    let us = UnicodeString { length: (name.len() * 2) as u16, max: (name.len() * 2) as u16, buffer: name.as_ptr() };
-    // SAFETY: lookups in ntdll; the query fills 16 bytes.
+    let so = std::env::var("VICTORY_UMEM_SO").unwrap_or_default();
+    // SAFETY: the calls below go through the library's own dispatcher and table.
     unsafe {
-        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-        let var = GetProcAddress(ntdll, c"__wine_unix_call_dispatcher".as_ptr().cast());
-        let Some(var) = var else {
-            tracing::warn!("umem: ntdll has no __wine_unix_call_dispatcher");
-            return None;
+        let (dispatch, funcs) = match victory_gpu::unixgate::load("/tmp/libumem_unix.so") {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(error = %e, "umem: the renderer library did not load");
+                return None;
+            }
         };
-        let dispatch: u64 = *(var as *const u64);
-        let mut res = [0u64; 2];
-        let st = NtQueryVirtualMemory(GetCurrentProcess() as *mut c_void, (&raw const us).cast(), 1002, res.as_mut_ptr().cast(), 16, std::ptr::null_mut());
-        if st != 0 {
-            tracing::warn!(status = format_args!("{st:#x}"), %so, "umem: the unix library did not load");
-            return None;
-        }
         let c = Client {
-            dispatch: std::mem::transmute::<u64, unsafe extern "system" fn(u64, u32, *mut c_void) -> i32>(dispatch),
-            funcs: res[1],
+            dispatch,
+            funcs,
             // The limits every run set (`VICTORY_UMEM_MAX_ALLOC_MB` / `_MAX_TOTAL_MB`, removed).
             max_alloc: 8192 * MIB,
             max_total: 16384 * MIB,
@@ -458,8 +433,8 @@ fn create_pool(c: &Client) -> Option<PagePool> {
 /// Address space of ours for the pool's window, above the title's 40 bits where the host allows.
 fn reserve_window(len: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{
-        MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements,
-        PAGE_NOACCESS, VirtualAlloc, VirtualAlloc2,
+        MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MemExtendedParameterAddressRequirements,
+        PAGE_NOACCESS, VirtualAlloc2,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
@@ -470,14 +445,15 @@ fn reserve_window(len: usize) -> Option<usize> {
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // Under Wine umem maps over a plain reservation. On Windows a view can only take the place of
+    // (part of) a placeholder, so the window is one.
+    let kind = if super::xmem::on_wine() { MEM_RESERVE } else { MEM_RESERVE | MEM_RESERVE_PLACEHOLDER };
     // SAFETY: a plain reservation; the parameter outlives the call.
-    let mut at =
-        unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS, &mut parameter, 1) }
-            as usize;
+    let mut at = unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), len, kind, PAGE_NOACCESS, &mut parameter, 1) } as usize;
     if at == 0 {
         tracing::info!(error = %std::io::Error::last_os_error(), "umem: the pool's window not above 2^41, anywhere then");
         // SAFETY: as above.
-        at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        at = unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), len, kind, PAGE_NOACCESS, std::ptr::null_mut(), 0) } as usize;
     }
     if at == 0 {
         tracing::warn!(error = %std::io::Error::last_os_error(), "umem: no address space for the page pool's window");

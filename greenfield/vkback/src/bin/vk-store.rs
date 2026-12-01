@@ -163,7 +163,7 @@ fn db_base(store: &Path) -> PathBuf {
 fn warm(store: &Path) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let gf = concat!(env!("CARGO_MANIFEST_DIR"));
-    let translate_dir: PathBuf = std::env::var_os("VKB_TRANSLATE_DIR").map(Into::into).unwrap_or_else(|| format!("{gf}/translate/target/release/translate-dir").into());
+    let translate_dir: PathBuf = std::env::var_os("VKB_TRANSLATE_DIR").map(Into::into).unwrap_or_else(|| format!("{gf}/translate/target/release/translate-dir{}", std::env::consts::EXE_SUFFIX).into());
     // No default: the live renderer's is a path compiled into vkback-unix; the run scripts pass it.
     let probe = std::env::var_os("VKB_DXIL_PROBE").map(PathBuf::from).ok_or("warm: VKB_DXIL_PROBE not set")?;
     let (folder, _build) = vkback::shader::cache_folder(&translate_dir, &probe).map_err(|e| format!("warm: no shader cache key: {e}"))?;

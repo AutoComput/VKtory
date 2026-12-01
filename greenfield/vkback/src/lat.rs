@@ -30,9 +30,7 @@ pub fn on() -> bool {
 }
 
 pub fn now_ns() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    umem::os::mono_ns()
 }
 
 /// One event now.
@@ -90,11 +88,7 @@ pub fn ev_text(kind: &str, text: &str) {
 /// The calling thread's CPU time (ns) and rusage counters: voluntary and involuntary switches, minor and major
 /// faults (`split_line`).
 pub fn thread_usage() -> (u64, [i64; 4]) {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) };
-    (ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64, [ru.ru_nvcsw, ru.ru_nivcsw, ru.ru_minflt, ru.ru_majflt])
+    (umem::os::thread_cpu_ns(), umem::os::thread_counts())
 }
 
 /// One label of the renderer's CPU time profile (`VulkanBackend::pf`).
@@ -200,13 +194,9 @@ pub fn flush() {
 pub fn thread_lines() -> Vec<String> {
     static CPU_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static RU_LAST: Mutex<[i64; 4]> = Mutex::new([0; 4]);
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    let cpu_ns = ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64;
+    let cpu_ns = umem::os::thread_cpu_ns();
     let last = CPU_LAST.swap(cpu_ns, Relaxed);
-    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) };
-    let now = [ru.ru_nvcsw, ru.ru_nivcsw, ru.ru_minflt, ru.ru_majflt];
+    let now = umem::os::thread_counts();
     let was = std::mem::replace(&mut *RU_LAST.lock().unwrap_or_else(|p| p.into_inner()), now);
     let mine = umem::lockwait::take_thread().into_iter().map(|(s, d, n)| (String::new(), s, d, n));
     let mut v = vec![
@@ -223,6 +213,8 @@ pub fn thread_lines() -> Vec<String> {
         format!("  umem ops and system calls since the last line (all threads): {}", umem::lockwait::take_spans()),
     ];
     v.extend(crate::selfread::line());
+    // The stall counters are Linux's (/proc, PSI); Windows has no such line.
+    #[cfg(unix)]
     v.push(stall_line());
     v
 }
@@ -232,6 +224,7 @@ pub fn thread_lines() -> Vec<String> {
 /// can't reclaim): its run-queue wait (`/proc/thread-self/schedstat`), the system's memory and IO
 /// stall time (PSI `some`), swap-ins and swap-outs (`/proc/vmstat`, pages) and the process's swapped-out
 /// memory (`VmSwap`). Reads four small proc files once per profile line.
+#[cfg(unix)]
 fn stall_line() -> String {
     static LAST: Mutex<[u64; 5]> = Mutex::new([0; 5]);
     let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
@@ -255,7 +248,7 @@ fn stall_line() -> String {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod stall_tests {
     #[test]
     fn stall_line_reads_the_proc_files() {

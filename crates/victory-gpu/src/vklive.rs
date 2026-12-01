@@ -139,9 +139,11 @@ fn send_window() {
         return;
     }
     let name: Vec<u16> = "__wine_x11_whole_window\0".encode_utf16().collect();
+    // On Windows itself the library presents into the window by its handle (no X window: 0).
+    let wine = crate::unixgate::on_wine();
     // SAFETY: a property read of the title's window; the name is NUL-terminated.
-    let xid = unsafe { GetPropW(hwnd as HWND, name.as_ptr()) } as u64;
-    if xid == 0 {
+    let xid = if wine { (unsafe { GetPropW(hwnd as HWND, name.as_ptr()) }) as u64 } else { 0 };
+    if wine && xid == 0 {
         if !WARNED.swap(true, Relaxed) {
             tracing::warn!(
                 hwnd = format_args!("{hwnd:#x}"),
@@ -150,7 +152,8 @@ fn send_window() {
         }
         return;
     }
-    if SENT.swap(xid, Relaxed) == xid {
+    let key = if wine { xid } else { hwnd as u64 };
+    if SENT.swap(key, Relaxed) == key {
         return;
     }
     let Some(c) = client() else { return };
@@ -252,23 +255,12 @@ fn client() -> Option<&'static Client> {
 }
 
 fn load() -> Option<Client> {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let so = std::env::var("VICTORY_UMEM_SO").unwrap_or_else(|_| "/tmp/libvkback_unix.so".into());
-    let name: Vec<u16> = format!("\\??\\Z:{}", so.replace('/', "\\")).encode_utf16().collect();
-    let us = UnicodeString { length: (name.len() * 2) as u16, max: (name.len() * 2) as u16, buffer: name.as_ptr() };
-    // SAFETY: lookups in ntdll; the query fills 16 bytes.
-    unsafe {
-        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-        let var = GetProcAddress(ntdll, c"__wine_unix_call_dispatcher".as_ptr().cast())?;
-        let dispatch: u64 = *(var as *const u64);
-        let mut res = [0u64; 2];
-        let st = NtQueryVirtualMemory(GetCurrentProcess() as *mut c_void, (&raw const us).cast(), 1002, res.as_mut_ptr().cast(), 16, std::ptr::null_mut());
-        if st != 0 {
-            tracing::warn!(status = format_args!("{st:#x}"), %so, "vkback live: the unix library did not load");
-            return None;
+    match crate::unixgate::load("/tmp/libvkback_unix.so") {
+        Ok((dispatch, funcs)) => Some(Client { dispatch, funcs }),
+        Err(e) => {
+            tracing::warn!(error = %e, "vkback live: the renderer library did not load");
+            None
         }
-        Some(Client { dispatch: std::mem::transmute::<u64, unsafe extern "system" fn(u64, u32, *mut c_void) -> i32>(dispatch), funcs: res[1] })
     }
 }
 

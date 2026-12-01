@@ -55,7 +55,7 @@ fn sources() -> Vec<(String, String)> {
                     walk(&p, root, out);
                 }
             } else if name.ends_with(".rs") {
-                let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
                 out.push((rel, std::fs::read_to_string(&p).unwrap_or_default()));
             }
         }
@@ -297,7 +297,7 @@ fn unix_call_codes_come_from_codes_rs() {
             if p.is_dir() {
                 walk(&p, root, out);
             } else if p.extension().is_some_and(|x| x == "rs") {
-                out.push((p.strip_prefix(root).unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&p).unwrap_or_default()));
+                out.push((p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read_to_string(&p).unwrap_or_default()));
             }
         }
     }

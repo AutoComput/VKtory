@@ -110,6 +110,16 @@ const OVERLAY_EVERY: Duration = Duration::from_millis(16);
 /// translator or driver, not a slow compile (a single pipeline takes seconds at most; verify r1).
 pub(crate) const STUCK: Duration = Duration::from_secs(60);
 /// A stuck pipeline's making is pushed on (without a wait) at most this often.
+/// How long a draw waits for its pipeline before it is given up: [`STUCK`], or `VKB_PIPE_WAIT_MS`
+/// (tune). A short limit trades the no-drops rule for frames that keep coming on a cold cache:
+/// draws whose pipeline is not made yet are left out until it is, and the pipelines of a frame are
+/// found (and compiled side by side on every worker) in that frame instead of one per wait. For
+/// the first runs on a driver that compiles a pipeline in seconds (NVIDIA: ~5 s each, measured).
+fn wait_limit() -> Duration {
+    static LIMIT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| crate::envc!("VKB_PIPE_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).map_or(STUCK, Duration::from_millis))
+}
+
 const PROBE_EVERY: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
@@ -278,7 +288,7 @@ impl VulkanBackend {
     /// Whether the current draw's wait is past [`STUCK`] (then it is given up: counted, noted).
     fn wait_stuck(&mut self) -> bool {
         let began = *self.hold.wait_began.get_or_insert_with(Instant::now);
-        if began.elapsed() < STUCK {
+        if began.elapsed() < wait_limit() {
             return false;
         }
         self.pipe_stats.1 += 1;

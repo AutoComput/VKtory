@@ -1973,7 +1973,7 @@ impl VulkanBackend {
         let (inp, asm, out) = (dir.join(format!("{hash}.spv")), dir.join(format!("{hash}.spvasm")), dir.join(format!("{hash}.dbg.spv")));
         let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
         std::fs::write(&inp, bytes).map_err(|e| e.to_string())?;
-        let o = std::process::Command::new("spirv-dis").arg(&inp).arg("-o").arg(&asm).output().map_err(|e| e.to_string())?;
+        let o = crate::shader::tools::output(std::process::Command::new("spirv-dis").arg(&inp).arg("-o").arg(&asm)).map_err(|e| e.to_string())?;
         if !o.status.success() {
             return Err("spirv-dis failed".into());
         }
@@ -2083,7 +2083,7 @@ impl VulkanBackend {
             outl.insert(at + i, c.clone());
         }
         std::fs::write(&asm, outl.join("\n")).map_err(|e| e.to_string())?;
-        let o = std::process::Command::new("spirv-as").arg("--target-env").arg("vulkan1.3").arg(&asm).arg("-o").arg(&out).output().map_err(|e| e.to_string())?;
+        let o = crate::shader::tools::output(std::process::Command::new("spirv-as").arg("--target-env").arg("vulkan1.3").arg(&asm).arg("-o").arg(&out)).map_err(|e| e.to_string())?;
         if !o.status.success() {
             return Err(format!("spirv-as: {}", String::from_utf8_lossy(&o.stderr)));
         }

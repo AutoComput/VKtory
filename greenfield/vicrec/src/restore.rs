@@ -14,7 +14,6 @@ use crate::memfile::MemReader;
 use crate::regions::{self, Regions};
 use std::collections::{BTreeMap, HashSet};
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 /// Where title memory lives. Addresses are the title's own.
@@ -111,25 +110,7 @@ impl AnonMmap {
 
 impl MemoryBackend for AnonMmap {
     fn reserve(&mut self, base: u64, len: u64) -> io::Result<()> {
-        // SAFETY: MAP_FIXED_NOREPLACE never replaces an existing mapping.
-        let p = unsafe {
-            libc::mmap(
-                base as *mut libc::c_void,
-                len as usize,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED_NOREPLACE,
-                -1,
-                0,
-            )
-        };
-        if p == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        if p as u64 != base {
-            // Old kernels ignore the flag and treat it as a hint.
-            unsafe { libc::munmap(p, len as usize) };
-            return Err(io::Error::other(format!("mapped at {:#x}, not {base:#x}", p as u64)));
-        }
+        sys::reserve(base, len)?;
         self.reserved.insert(base, len);
         Ok(())
     }
@@ -144,18 +125,7 @@ impl MemoryBackend for AnonMmap {
         let mut g = addr & !(GRANULE - 1);
         while g < end {
             if self.region_of(g).is_none() {
-                // SAFETY: MAP_FIXED_NOREPLACE never replaces a mapping.
-                let p = unsafe {
-                    libc::mmap(
-                        g as *mut libc::c_void,
-                        GRANULE as usize,
-                        libc::PROT_READ | libc::PROT_WRITE,
-                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
-                        -1,
-                        0,
-                    )
-                };
-                if p == libc::MAP_FAILED || p as u64 != g {
+                if !sys::map_rw(g, GRANULE) {
                     return Err(io::Error::other(format!("{g:#x} is outside the reserved regions and cannot be mapped")));
                 }
                 self.reserved.insert(g, GRANULE);
@@ -167,13 +137,9 @@ impl MemoryBackend for AnonMmap {
         let mut g = addr & !(GRANULE - 1);
         while g < end {
             if self.committed.insert(g) {
-                // SAFETY: the granule lies inside a range we reserved.
-                let r = unsafe {
-                    libc::mprotect(g as *mut libc::c_void, GRANULE as usize, libc::PROT_READ | libc::PROT_WRITE)
-                };
-                if r != 0 {
+                if let Err(e) = sys::commit_rw(g, GRANULE) {
                     self.committed.remove(&g);
-                    return Err(io::Error::last_os_error());
+                    return Err(e);
                 }
             }
             g += GRANULE;
@@ -217,7 +183,128 @@ impl MemoryBackend for AnonMmap {
     }
 }
 
-/// A mapping of this process (from `/proc/self/maps`).
+pub use sys::read_exact_at;
+
+/// The system calls behind [`AnonMmap`] and the positioned read of `same.bin`.
+#[cfg(unix)]
+mod sys {
+    use std::io;
+    use std::os::unix::fs::FileExt;
+
+    /// `[base, base + len)` reserved without access at exactly `base` (`MAP_FIXED_NOREPLACE`, so an
+    /// existing mapping is never replaced).
+    pub fn reserve(base: u64, len: u64) -> io::Result<()> {
+        // SAFETY: MAP_FIXED_NOREPLACE never replaces an existing mapping.
+        let p = unsafe {
+            libc::mmap(
+                base as *mut libc::c_void,
+                len as usize,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        if p as u64 != base {
+            // Old kernels ignore the flag and treat it as a hint.
+            unsafe { libc::munmap(p, len as usize) };
+            return Err(io::Error::other(format!("mapped at {:#x}, not {base:#x}", p as u64)));
+        }
+        Ok(())
+    }
+
+    /// Fresh read-write memory at exactly `at` where nothing is mapped; false when that fails.
+    pub fn map_rw(at: u64, len: u64) -> bool {
+        // SAFETY: MAP_FIXED_NOREPLACE never replaces a mapping.
+        let p = unsafe {
+            libc::mmap(
+                at as *mut libc::c_void,
+                len as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        p != libc::MAP_FAILED && p as u64 == at
+    }
+
+    /// Makes part of a reservation of ours read-write.
+    pub fn commit_rw(at: u64, len: u64) -> io::Result<()> {
+        // SAFETY: the caller passes a range inside a reservation of ours.
+        let r = unsafe { libc::mprotect(at as *mut libc::c_void, len as usize, libc::PROT_READ | libc::PROT_WRITE) };
+        if r != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    /// Fills `buf` from `f` at `offset` (a positioned read; the file cursor is not shared state).
+    pub fn read_exact_at(f: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        f.read_exact_at(buf, offset)
+    }
+}
+
+/// The system calls behind [`AnonMmap`] and the positioned read of `same.bin`.
+#[cfg(windows)]
+mod sys {
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::fs::FileExt;
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE};
+
+    /// `[base, base + len)` reserved without access at exactly `base` (VirtualAlloc fails on an
+    /// address that is taken; it rounds an address that is not 64 KiB aligned down, which is refused).
+    pub fn reserve(base: u64, len: u64) -> io::Result<()> {
+        // SAFETY: MEM_RESERVE never replaces an existing allocation.
+        let p = unsafe { VirtualAlloc(base as *const c_void, len as usize, MEM_RESERVE, PAGE_NOACCESS) };
+        if p.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        if p as u64 != base {
+            unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+            return Err(io::Error::other(format!("mapped at {:#x}, not {base:#x}", p as u64)));
+        }
+        Ok(())
+    }
+
+    /// Fresh read-write memory at exactly `at` where nothing is allocated; false when that fails.
+    pub fn map_rw(at: u64, len: u64) -> bool {
+        // SAFETY: MEM_RESERVE never replaces an existing allocation.
+        let p = unsafe { VirtualAlloc(at as *const c_void, len as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        if !p.is_null() && p as u64 != at {
+            unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+            return false;
+        }
+        !p.is_null()
+    }
+
+    /// Commits part of a reservation of ours read-write.
+    pub fn commit_rw(at: u64, len: u64) -> io::Result<()> {
+        // SAFETY: the caller passes a range inside a reservation of ours.
+        let p = unsafe { VirtualAlloc(at as *const c_void, len as usize, MEM_COMMIT, PAGE_READWRITE) };
+        if p.is_null() { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    /// Fills `buf` from `f` at `offset` (a positioned read; the file cursor is not shared state).
+    pub fn read_exact_at(f: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+        while !buf.is_empty() {
+            match f.seek_read(buf, offset) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A mapping of this process (from `/proc/self/maps`; on Windows an allocation VirtualQuery
+/// reports, named by its type).
 #[derive(Clone, Debug)]
 pub struct HostMapping {
     pub start: u64,
@@ -225,6 +312,32 @@ pub struct HostMapping {
     pub name: String,
 }
 
+#[cfg(windows)]
+pub fn self_maps() -> Vec<HostMapping> {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_FREE, MEM_IMAGE, MEM_MAPPED};
+    let mut out: Vec<HostMapping> = vec![];
+    let mut at = 0usize;
+    loop {
+        let mut m = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: fills `m`; an address past the user space makes it return 0.
+        if unsafe { VirtualQuery(at as *const _, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 || m.RegionSize == 0 {
+            break;
+        }
+        let (start, end) = (m.BaseAddress as u64, m.BaseAddress as u64 + m.RegionSize as u64);
+        if m.State != MEM_FREE {
+            let name = match m.Type { MEM_IMAGE => "image", MEM_MAPPED => "mapped", _ => "private" };
+            // Regions of one allocation are one mapping.
+            match out.last_mut() {
+                Some(l) if l.end == start && l.name == name && m.AllocationBase as u64 <= l.start => l.end = end,
+                _ => out.push(HostMapping { start, end, name: name.to_owned() }),
+            }
+        }
+        at = end as usize;
+    }
+    out
+}
+
+#[cfg(unix)]
 pub fn self_maps() -> Vec<HostMapping> {
     let text = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
     text.lines()
@@ -390,7 +503,7 @@ pub fn restore(folder: &Path, backend: &mut dyn MemoryBackend, upto_frames: Opti
                         return false;
                     };
                     buf.resize(len as usize, 0);
-                    if let Err(e) = f.read_exact_at(&mut buf, offset) {
+                    if let Err(e) = sys::read_exact_at(f, &mut buf, offset) {
                         err = Some(e);
                         return false;
                     }
@@ -451,5 +564,33 @@ impl MemoryBackend for Box<dyn MemoryBackend> {
     }
     fn auto_reserved(&self) -> u64 {
         (**self).auto_reserved()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The anonymous backend at fixed addresses: a reservation, writes that commit granules as
+    /// they come, reads back (zero where nothing was written), and a write outside every reserved
+    /// region mapped on its own; the reservation shows among this process's mappings.
+    #[test]
+    fn anon_mmap_holds_what_was_written() {
+        let base = 0x2c00_0000_0000u64;
+        let mut m = AnonMmap::new();
+        m.reserve(base, 4 * GRANULE).unwrap();
+        assert!(m.reserve(base, GRANULE).is_err(), "a taken range is refused");
+        assert!(self_maps().iter().any(|h| h.start <= base && base < h.end), "the reservation is a mapping of this process");
+        m.write(base + GRANULE - 2, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(m.committed(), 2 * GRANULE);
+        let mut out = [9u8; 6];
+        assert!(m.read(base + GRANULE - 3, &mut out));
+        assert_eq!(out, [0, 1, 2, 3, 4, 0]);
+        m.write(base + 8 * GRANULE, &[7]).unwrap();
+        assert_eq!(m.auto_reserved(), 1);
+        let mut one = [0u8];
+        assert!(m.read(base + 8 * GRANULE, &mut one));
+        assert_eq!(one, [7]);
+        assert!(!m.read(base + 6 * GRANULE, &mut one), "nothing there");
     }
 }

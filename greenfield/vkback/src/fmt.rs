@@ -1,6 +1,15 @@
 //! DXGI format numbers to Vulkan formats.
 use ash::vk::Format as F;
 
+/// Whether the device offers D16_UNORM_S8_UINT as a depth/stencil target (RADV does; NVIDIA has
+/// no such format). Set by `Dev::from_umem`.
+pub static HAS_D16_S8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The console's D16_UNORM_S8_UINT here: itself, or D32_SFLOAT_S8_UINT on a device without it.
+fn d16_s8() -> F {
+    if HAS_D16_S8.load(std::sync::atomic::Ordering::Relaxed) { F::D16_UNORM_S8_UINT } else { F::D32_SFLOAT_S8_UINT }
+}
+
 /// (Vulkan format, bytes per texel). `depth_ok`: the resource may be a depth
 /// target, so typeless formats with a depth twin map to the depth format.
 pub fn dxgi(f: u32, depth_ok: bool) -> Option<(F, u32)> {
@@ -74,10 +83,10 @@ pub fn dxgi(f: u32, depth_ok: bool) -> Option<(F, u32)> {
         99 => (F::BC7_SRGB_BLOCK, 16),
         87 => (F::B8G8R8A8_UNORM, 4),
         // Console formats (d3d12_x): D16_UNORM_S8_UINT and its depth and stencil views.
-        118 => (F::D16_UNORM_S8_UINT, 4),
-        119 if depth_ok => (F::D16_UNORM_S8_UINT, 4),
+        118 => (d16_s8(), 4),
+        119 if depth_ok => (d16_s8(), 4),
         119 => (F::R16_UNORM, 2),
-        120 if depth_ok => (F::D16_UNORM_S8_UINT, 4),
+        120 if depth_ok => (d16_s8(), 4),
         120 => (F::R8_UINT, 1),
         91 => (F::B8G8R8A8_SRGB, 4),
         _ => {

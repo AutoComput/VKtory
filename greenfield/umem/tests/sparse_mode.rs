@@ -19,8 +19,14 @@ fn the_title_window_holds_every_title_address_at_its_own_offset() {
     let w = (0x18_0000_0000usize..1 << TITLE_ADDRESS_BITS).step_by(0x1000_0000).find_map(|a| reserve(Some(a), 64 * MIB).ok()).unwrap();
     let a = h.mem.commit(Kind::GttCached, w, 4 * MIB).unwrap();
     let l = h.mem.locate(w + 4096).unwrap();
-    assert_eq!(l.buffer, buffer, "a mapping below the window's end lands in the title window");
-    assert_eq!(l.offset, w as u64 + 4096);
+    if cfg!(windows) {
+        // The window is two buffers of 64 GiB at consecutive device addresses: this address is in the second.
+        assert_ne!(l.buffer, buffer);
+        assert_eq!(l.offset, (w as u64 + 4096) & ((1 << 36) - 1));
+    } else {
+        assert_eq!(l.buffer, buffer, "a mapping below the window's end lands in the title window");
+        assert_eq!(l.offset, w as u64 + 4096);
+    }
     assert_eq!(l.device_address, da + w as u64 + 4096);
     assert_eq!(h.mem.device_bias(), da);
     h.mem.decommit(&a).unwrap();

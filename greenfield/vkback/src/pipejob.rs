@@ -72,6 +72,10 @@ impl Code {
 /// `None`, a cache from before gpu-3), and those made with the size vkd3d-proton would pick.
 pub static WAVES_UNKNOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static WAVE32_STAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The widest subgroup the device runs (maxSubgroupSize; set by `Dev::from_umem`). A stage whose
+/// console size is wider gets no required size: the device cannot run it, and the translator was
+/// told so (`VICTORY_HOST_MAX_WAVE`) and wrote the program in its narrower form.
+pub static HOST_MAX_LANES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(64);
 
 /// The required subgroup size of a stage, 0 lanes = none (`None`).
 /// Mesh and task stages keep 64 lanes: RADV compiles mesh shaders as wave64 anyway
@@ -204,7 +208,7 @@ pub fn make_with(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: 
                 }
             }
         }
-        let mut sizes: Vec<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo> = job.stages.iter().map(|(st, c, w)| vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(stage_size(*st, *w).unwrap_or(0))).collect();
+        let mut sizes: Vec<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo> = job.stages.iter().map(|(st, c, w)| vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(stage_size(*st, *w).filter(|&n| n <= HOST_MAX_LANES.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0))).collect();
         let mut sci = vec![];
         for (((st, _, _), m), sz) in job.stages.iter().zip(&modules).zip(sizes.iter_mut()) {
             let mut ci = vk::PipelineShaderStageCreateInfo::default().stage(*st).module(*m).name(c"main");
@@ -535,8 +539,12 @@ impl Workers {
 }
 
 /// Where the pipeline cache of this device is kept.
+/// (`$XDG_CACHE_HOME` or `~/.cache` on Linux, `%LOCALAPPDATA%` on Windows).
 pub fn cache_path(props: &vk::PhysicalDeviceProperties) -> Option<PathBuf> {
+    #[cfg(unix)]
     let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
     let uuid: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
     Some(base.join("victory").join("vkback").join(format!("pipelines-{:04x}-{:04x}-{uuid}.bin", props.vendor_id, props.device_id)))
 }
@@ -550,7 +558,7 @@ fn remove_stale_temps(path: &std::path::Path) {
     for e in entries.flatten() {
         let name = e.file_name();
         let Some(pid) = name.to_str().and_then(|n| n.strip_prefix(&prefix)).and_then(|p| p.parse::<u32>().ok()) else { continue };
-        if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        if !umem::os::process_alive(pid) {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -641,7 +649,8 @@ mod tests {
         p.pipeline_cache_uuid[0] = 0xab;
         let path = super::cache_path(&p).unwrap();
         let s = path.to_string_lossy();
-        assert!(s.contains("victory/vkback/pipelines-1002-7550-ab00"), "{s}");
+        let named = path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("pipelines-1002-7550-ab00"));
+        assert!(named && path.parent().is_some_and(|d| d.ends_with("victory/vkback")), "{s}");
     }
 
     #[test]

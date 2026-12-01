@@ -8,6 +8,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+/// The `rect-gs` tool: beside translate-dir, with the platform's executable suffix.
+fn rect_gs_path(translate_dir: &Path) -> PathBuf {
+    translate_dir.with_file_name(format!("rect-gs{}", std::env::consts::EXE_SUFFIX))
+}
+
 /// A lock of `Mem`'s, whatever panicked while holding it: its tables are single inserts and
 /// removes, valid whatever happened beside them (as xlate.rs takes its job map).
 #[track_caller]
@@ -182,7 +187,7 @@ impl Tools {
     /// it every rectangle list quietly draws as triangles, the half-square grid over the screen
     /// (2026-11-27, faces f1: a copied translate-dir without rect-gs). Empty when all are there.
     pub fn missing(&self) -> Vec<String> {
-        let rect = self.translate_dir.with_file_name("rect-gs");
+        let rect = rect_gs_path(&self.translate_dir);
         [(&self.translate_dir, "translate-dir (no shader translates)"), (&self.probe, "dxil-probe (no shader translates)"), (&rect, "rect-gs beside translate-dir (rectangle lists would draw as triangles: the half-square grid; copy rect-gs with translate-dir)")]
             .into_iter()
             .filter(|(p, _)| !p.is_file())
@@ -205,7 +210,7 @@ impl Tools {
         for e in std::fs::read_dir(&self.scratch).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let pid = name.split('-').next().and_then(|p| p.parse::<u32>().ok());
-            if pid.is_some_and(|p| !Path::new(&format!("/proc/{p}")).exists()) && std::fs::remove_dir_all(e.path()).is_ok() {
+            if pid.is_some_and(|p| !umem::os::process_alive(p)) && std::fs::remove_dir_all(e.path()).is_ok() {
                 n += 1;
             }
         }
@@ -460,7 +465,7 @@ impl Tools {
                 }
             }
         }
-        let _ = Command::new(&self.translate_dir).arg(&tin).arg(&tout).output();
+        let _ = output(Command::new(&self.translate_dir).arg(&tin).arg(&tout));
         // (dir, hash) of every translated shader
         let mut found = vec![];
         for d in std::fs::read_dir(&tout).into_iter().flatten().flatten() {
@@ -527,7 +532,7 @@ impl Tools {
         std::fs::create_dir_all(&tmp_in).map_err(|e| e.to_string())?;
         let name = format!("{stage}-{hash}.bin");
         std::fs::write(tmp_in.join(&name), container).map_err(|e| format!("{}: {e}", tmp_in.display()))?;
-        let o = Command::new(&self.translate_dir).arg(&tmp_in).arg(&tmp_out).output().map_err(|e| e.to_string())?;
+        let o = output(Command::new(&self.translate_dir).arg(&tmp_in).arg(&tmp_out)).map_err(|e| e.to_string())?;
         if !o.status.success() {
             return Err(format!("translate-dir: {}", String::from_utf8_lossy(&o.stderr)));
         }
@@ -559,7 +564,7 @@ impl Tools {
         if !root_arg.is_empty() {
             cmd.arg("--root").arg(&root_arg);
         }
-        let said = cmd.output().map_err(|e| e.to_string()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        let said = output(&mut cmd).map_err(|e| e.to_string()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
         let out = match said {
             Ok(out) if out.contains("\"status\":\"ok\"") => out,
             other => return Err(format!("dxil-spirv: {}", other.unwrap_or_else(|e| e))),
@@ -622,7 +627,7 @@ impl Tools {
     /// hidden by stages an older tool made.
     pub(super) fn rect_tool(&self) -> &'static str {
         static TOOL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        TOOL.get_or_init(|| std::fs::read(self.translate_dir.with_file_name("rect-gs")).map_or_else(|_| "unknown".into(), |b| blake3::hash(&b).to_hex()[..16].to_owned()))
+        TOOL.get_or_init(|| std::fs::read(rect_gs_path(&self.translate_dir)).map_or_else(|_| "unknown".into(), |b| blake3::hash(&b).to_hex()[..16].to_owned()))
     }
 
     /// The rectangle-list geometry stage of vertex shader `vs` with pixel shader `ps`, if memory
@@ -685,17 +690,43 @@ impl Tools {
             None => "-".into(),
         };
         let gs_dxil = dir.join("gs.dxil");
-        let tool = self.translate_dir.with_file_name("rect-gs");
-        let o = Command::new(&tool).arg(&vs_dxil).arg(&ps_dxil).arg(&gs_dxil).output().map_err(|e| format!("{}: {e}", tool.display()))?;
+        let tool = rect_gs_path(&self.translate_dir);
+        let o = output(Command::new(&tool).arg(&vs_dxil).arg(&ps_dxil).arg(&gs_dxil)).map_err(|e| format!("{}: {e}", tool.display()))?;
         if !o.status.success() {
             return Err(format!("rect-gs: {}", String::from_utf8_lossy(&o.stderr).trim()));
         }
         let spv = dir.join("gs.spv");
-        let o = Command::new(&self.probe).arg(&gs_dxil).arg(&spv).arg("--push-base").arg("0").arg("--user-dwords").arg("0").output().map_err(|e| e.to_string())?;
+        let o = output(Command::new(&self.probe).arg(&gs_dxil).arg(&spv).arg("--push-base").arg("0").arg("--user-dwords").arg("0")).map_err(|e| e.to_string())?;
         let said = String::from_utf8_lossy(&o.stdout);
         if !said.contains("\"status\":\"ok\"") {
             return Err(format!("dxil-spirv (rect gs): {said}"));
         }
         std::fs::read(&spv).map_err(|e| e.to_string())
     }
+}
+
+/// Runs a tool to its end and returns its exit status and what it printed.
+#[cfg(unix)]
+pub(crate) fn output(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    cmd.output()
+}
+
+/// Runs a tool to its end and returns its exit status and what it printed. The tool prints into
+/// two files, read once it has ended: with pipes, the read waits for every holder of the pipe's
+/// other end, and on Windows another process started meanwhile inherits that end and can keep it
+/// open long after the tool is gone.
+#[cfg(windows)]
+pub(crate) fn output(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = |kind: &str| std::env::temp_dir().join(format!("vkback-tool-{}-{n}.{kind}", std::process::id()));
+    let (out, err) = (name("out"), name("err"));
+    let status = cmd.stdin(std::process::Stdio::null()).stdout(std::fs::File::create(&out)?).stderr(std::fs::File::create(&err)?).status();
+    let read = |p: &Path| {
+        let bytes = std::fs::read(p).unwrap_or_default();
+        let _ = std::fs::remove_file(p);
+        bytes
+    };
+    let (stdout, stderr) = (read(&out), read(&err));
+    Ok(std::process::Output { status: status?, stdout, stderr })
 }

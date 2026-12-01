@@ -1401,9 +1401,14 @@ pub fn host_settings() -> [u32; 4] {
 /// (victory-gpu, for the descriptor slots a draw reads). These were the D3D12 host device's
 /// probed values on the RX 9070 XT (host.rs, descriptor/host.rs `probe_view_limit`) until that
 /// device went (cleanup, 2026-11-29).
+///
+/// `VICTORY_HOST_MAX_WAVE=32` names a card whose waves have 32 lanes and no more (NVIDIA): console
+/// wave64 programs are then lowered in their 32-lane forms, without RDNA's float behaviour. Both
+/// callers read it, so the PE side and translate-dir agree.
 pub fn set_vkback_host() {
-    set_host_max_wave(64);
-    set_host_rdna(true);
+    let narrow = std::env::var("VICTORY_HOST_MAX_WAVE").is_ok_and(|v| v.trim() == "32");
+    set_host_max_wave(if narrow { 32 } else { 64 });
+    set_host_rdna(!narrow);
     super::shader::set_raw_views(VKBACK_RAW_VIEWS);
     super::shader::set_view_heap_limit(VKBACK_RAW_VIEWS - 1);
 }

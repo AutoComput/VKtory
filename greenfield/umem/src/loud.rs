@@ -91,9 +91,7 @@ fn abort(line: &str) {
     std::thread::sleep(std::time::Duration::from_millis(300));
     // SIGKILL, not abort(): under Wine a SIGABRT on a thread of the unix library goes into Wine's
     // own signal handler, which may turn it into an exception the title catches and runs on.
-    unsafe {
-        libc::kill(libc::getpid(), libc::SIGKILL);
-    }
+    crate::os::kill_self();
 }
 
 /// The counts for a stats line: every kind hit since the last summary with its window and total,

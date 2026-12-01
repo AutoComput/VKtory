@@ -30,7 +30,12 @@ pub fn small_cfg() -> Config {
 /// A fresh 64 GiB-aligned reserved window of `len` bytes at a fixed address.
 pub fn window(len: u64) -> usize {
     let n = NEXT.fetch_add(1, Ordering::SeqCst);
-    let at = 0x2000_0000_0000usize + n * 0x10_0000_0000 + (std::process::id() as usize % 64) * 0x1000_0000_0000 / 64;
+    // (Windows: inside the title window, the only sparse window there; 1 GiB apart.)
+    let at = if cfg!(windows) { 0x4_0000_0000usize + n * 0x4000_0000 } else { 0x2000_0000_0000usize + n * 0x10_0000_0000 + (std::process::id() as usize % 64) * 0x1000_0000_0000 / 64 };
+    if cfg!(windows) {
+        // The title window is small: step past what other tests of this process hold.
+        return (0..64).find_map(|k| reserve(Some(at + k * 0x4000_0000), len).ok()).expect("reserve window");
+    }
     reserve(Some(at), len).expect("reserve window")
 }
 
@@ -84,7 +89,9 @@ impl Drop for Harness {
 pub unsafe fn rd(a: usize) -> u32 { std::ptr::read_volatile(a as *const u32) }
 pub unsafe fn wr(a: usize, v: u32) { std::ptr::write_volatile(a as *mut u32, v) }
 
-/// Is the first byte at `a` readable (without faulting)? Uses write(2) to a pipe.
+/// Is the first byte at `a` readable (without faulting)? Linux: write(2) to a pipe; Windows: the
+/// page's state and protection.
+#[cfg(unix)]
 pub fn readable(a: usize) -> bool {
     unsafe {
         let mut fds = [0i32; 2];
@@ -96,10 +103,19 @@ pub fn readable(a: usize) -> bool {
     }
 }
 
+#[cfg(windows)]
+pub fn readable(a: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
+    let mut m = MEMORY_BASIC_INFORMATION::default();
+    unsafe { VirtualQuery(a as *const _, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+    m.State == MEM_COMMIT && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && m.Protect != 0
+}
+
 /// Like `window`, but below 2^40 (title-like addresses for the sparse-window mode).
 pub fn window_low(len: u64) -> usize {
     let n = NEXT.fetch_add(1, Ordering::SeqCst);
-    let mut at = 0x10_0000_0000usize + (n % 32) * 0x4_0000_0000 + (std::process::id() as usize % 16) * 0x40_0000_0000;
+    // (Windows: inside the title window, the only sparse window there.)
+    let mut at = if cfg!(windows) { 0x4_0000_0000usize + n * 0x4000_0000 } else { 0x10_0000_0000usize + (n % 32) * 0x4_0000_0000 + (std::process::id() as usize % 16) * 0x40_0000_0000 };
     loop {
         if let Ok(a) = reserve(Some(at), len) { return a; }
         at += 0x1_0000_0000;

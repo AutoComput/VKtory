@@ -17,9 +17,10 @@ impl Presenter {
         let bytes = px.len() as u64 * 4;
         if self.panel.as_ref().is_none_or(|b| b.size < bytes) {
             if let Some(b) = self.panel.take() {
-                d.free_buf(b);
+                self.panels_outgrown.push(b);
             }
-            self.panel = Some(d.buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?);
+            // Twice what this line needs: lines grow by a digit at a time.
+            self.panel = Some(d.buffer(bytes * 2, vk::BufferUsageFlags::STORAGE_BUFFER, true)?);
         }
         let b = self.panel.as_ref().unwrap();
         unsafe {

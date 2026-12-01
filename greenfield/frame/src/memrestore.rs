@@ -6,7 +6,6 @@ use crate::scan::Scan;
 use crate::snapshot::{self, SparseMemory};
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 use vicrec::event::{Parsed, Reader};
 
 /// Restores `ranges` (start, length). Pages nothing wrote read as zeros.
@@ -33,7 +32,7 @@ pub fn restore_ranges(scan: &Scan, ranges: &[(u64, u64)], upto_seq: u64) -> io::
                 if mem.wants(addr, u64::from(len)) {
                     if let Some(f) = &same {
                         buf.resize(len as usize, 0);
-                        if f.read_exact_at(&mut buf, offset).is_ok() {
+                        if vicrec::restore::read_exact_at(f, &mut buf, offset).is_ok() {
                             mem.write(addr, &buf);
                         }
                     }
@@ -93,7 +92,7 @@ pub fn restore_probes(scan: &Scan, probes: &[Probe]) -> io::Result<Vec<Option<Ve
                 if mem.wants(addr, u64::from(len)) {
                     if let Some(f) = &same {
                         buf.resize(len as usize, 0);
-                        if f.read_exact_at(&mut buf, offset).is_ok() {
+                        if vicrec::restore::read_exact_at(f, &mut buf, offset).is_ok() {
                             mem.write(addr, &buf);
                         }
                     }

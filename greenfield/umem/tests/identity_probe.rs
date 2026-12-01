@@ -1,3 +1,5 @@
+// The dma-buf and RADV experiments behind the Linux design; nothing here applies to other systems.
+#![cfg(unix)]
 //! Probe: can a block's device address equal its title CPU address?
 mod common;
 use ash::vk;

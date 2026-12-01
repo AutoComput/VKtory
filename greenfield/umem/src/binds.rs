@@ -130,7 +130,7 @@ pub(crate) struct Dead {
     pub(crate) after: u64,
     /// The reader timeline value to pass before the memory goes (`reader_reserved` at `bury`).
     pub(crate) reader_after: u64,
-    pub(crate) fd: i32,
+    pub(crate) fd: crate::os::Fd,
     pub(crate) buffer: vk::Buffer,
     pub(crate) memory: vk::DeviceMemory,
 }
@@ -380,9 +380,13 @@ impl Memory {
             self.flush_binds(st);
         }
         st.pending_ranges.insert(s, e);
+        // Binds are whole tiles of `BIND_GRAIN`; ranges outside the sparse windows are not bound
+        // (`crate::bindable`).
+        let e = e.next_multiple_of(crate::BIND_GRAIN);
         while s < e {
             let idx = s >> WIN_SHIFT;
             let hi = e.min((idx + 1) << WIN_SHIFT);
+            if !crate::bindable(idx) { s = hi; continue; }
             let w = self.window(st, idx)?;
             bindlog::bind(s, hi - s, memory != vk::DeviceMemory::null());
             st.pending.push((w.buffer, vk::SparseMemoryBind { resource_offset: s - (idx << WIN_SHIFT), size: hi - s,
@@ -515,7 +519,7 @@ impl Memory {
 
     /// Frees a chunk's Vulkan objects once the GPU is past everything queued so far (its unbinds,
     /// and the reader's work submitted before them).
-    pub(crate) unsafe fn bury(&self, st: &mut State, fd: i32, buffer: vk::Buffer, memory: vk::DeviceMemory) {
+    pub(crate) unsafe fn bury(&self, st: &mut State, fd: crate::os::Fd, buffer: vk::Buffer, memory: vk::DeviceMemory) {
         // The flush that carries the unbinds queued so far (sent by the next `send`).
         self.prepare(st, true);
         let o = self.order();
@@ -537,9 +541,9 @@ impl Memory {
         st.graveyard.retain(|d| {
             if d.after > done || d.reader_after > read { return true; }
             unsafe {
-                libc::close(d.fd);
                 self.device.destroy_buffer(d.buffer, None);
                 self.device.free_memory(d.memory, None);
+                crate::os::close(d.fd);
             }
             bindlog::line(format_args!("chunk freed mem={:#x}", vk::Handle::as_raw(d.memory)));
             false
@@ -552,9 +556,9 @@ impl Memory {
     /// Teardown: everything buried is freed (the device is idle).
     pub(crate) unsafe fn reap_all(&self, st: &mut State) {
         for d in st.graveyard.drain(..) {
-            libc::close(d.fd);
             self.device.destroy_buffer(d.buffer, None);
             self.device.free_memory(d.memory, None);
+            crate::os::close(d.fd);
         }
     }
 }

@@ -44,6 +44,33 @@ pub struct Buf {
     pub addr: u64,
 }
 
+/// The device addresses of the buffers made here (start -> bytes, where made, whether freed since),
+/// for naming an address the device faulted on ([`whose_address`]). Freed ones stay until another
+/// buffer takes their address.
+static BUFFERS: std::sync::Mutex<std::collections::BTreeMap<u64, (u64, &'static std::panic::Location<'static>, bool)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn note_buffer(addr: u64, size: u64, at: &'static std::panic::Location<'static>) {
+    BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).insert(addr, (size.max(4), at, false));
+}
+
+fn note_freed(addr: u64) {
+    if let Some(b) = BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&addr) {
+        b.2 = true;
+    }
+}
+
+/// The buffer of ours that holds device address `da`, or the nearest one below it.
+pub fn whose_address(da: u64) -> Option<String> {
+    let b = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    let (&start, &(size, at, freed)) = b.range(..=da).next_back()?;
+    let state = if freed { "freed" } else { "live" };
+    Some(if da - start < size {
+        format!("vkback buffer {start:#x}+{size:#x} ({state}, made at {}:{}) +{:#x}", at.file(), at.line(), da - start)
+    } else {
+        format!("{:#x} past the end of vkback buffer {start:#x}+{size:#x} ({state}, made at {}:{})", da - start - size, at.file(), at.line())
+    })
+}
+
 /// Whether the physical device offers the extension `name`.
 fn has_ext(instance: &Instance, phys: vk::PhysicalDevice, name: &std::ffi::CStr) -> bool {
     unsafe { instance.enumerate_device_extension_properties(phys) }.is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(name)))
@@ -138,6 +165,11 @@ impl Dev {
             let custom_border = m.has_custom_border_color();
             let present_wait = m.has_present_wait();
             crate::pipejob::DEPTH_CLIP_EXT.store(m.has_depth_clip_enable(), std::sync::atomic::Ordering::Relaxed);
+            let d16_s8 = instance.get_physical_device_format_properties(phys, vk::Format::D16_UNORM_S8_UINT).optimal_tiling_features;
+            crate::fmt::HAS_D16_S8.store(d16_s8.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT), std::sync::atomic::Ordering::Relaxed);
+            let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
+            instance.get_physical_device_properties2(phys, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut p13));
+            crate::pipejob::HOST_MAX_LANES.store(p13.max_subgroup_size, std::sync::atomic::Ordering::Relaxed);
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
             Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, present_wait, mesh_queries: m.has_mesh_queries(), keep: Some(m) })
         }
@@ -174,6 +206,7 @@ impl Dev {
             self.dev.bind_buffer_memory(buf, mem, 0).map_err(|e| e.to_string())?;
             let ptr = if host { self.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(|e| e.to_string())? as *mut u8 } else { std::ptr::null_mut() };
             let addr = self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
+            note_buffer(addr, size, std::panic::Location::caller());
             Ok(Buf { buf, mem, ptr, size, addr })
         }
     }
@@ -200,6 +233,7 @@ impl Dev {
             self.dev.bind_buffer_memory(buf, mem, 0).map_err(|e| e.to_string())?;
             let ptr = self.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(|e| e.to_string())? as *mut u8;
             let addr = self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
+            note_buffer(addr, size, std::panic::Location::caller());
             Ok(Buf { buf, mem, ptr, size, addr })
         }
     }
@@ -216,11 +250,13 @@ impl Dev {
             self.dev.bind_buffer_memory(buf, mem, 0).map_err(|e| e.to_string())?;
             let ptr = self.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(|e| e.to_string())? as *mut u8;
             let addr = self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
+            note_buffer(addr, size, std::panic::Location::caller());
             Ok(Buf { buf, mem, ptr, size, addr })
         }
     }
 
     pub fn free_buf(&self, b: Buf) {
+        note_freed(b.addr);
         unsafe {
             self.dev.destroy_buffer(b.buf, None);
             self.dev.free_memory(b.mem, None);

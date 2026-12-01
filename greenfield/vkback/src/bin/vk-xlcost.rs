@@ -13,7 +13,8 @@
 //!
 //! Usage: `vk-xlcost <translate-dir out> <out.tsv> [--probe <dxil-probe>] [--jobs N]
 //! [--only <file of hashes>] [--isa <dir>]` (`--isa`: keep each shader's assembly as `<dir>/<hash>.s`).
-//! The probe defaults to `~/.local/share/victory/vkback/dxil-probe`, the one runs use.
+//! The probe defaults to `vkback/dxil-probe` in victory's data folder (`vkback::shaderstore::data_home`,
+//! `~/.local/share/victory` on Linux), the one runs use.
 //!
 //! Why home-made (rule 19): RGP and Fossilize need a run or a capture; this needs neither and covers
 //! all ~2,700 compute shaders of the store in minutes. Cost: GPU-driver compiles only (no
@@ -42,8 +43,8 @@ fn args() -> Result<Args, String> {
     if a.len() < 2 {
         return Err(usage.into());
     }
-    let home = std::env::var("HOME").unwrap_or_default();
-    let mut r = Args { dir: a[0].clone().into(), out: a[1].clone().into(), probe: format!("{home}/.local/share/victory/vkback/dxil-probe").into(), jobs: 6, only: None, isa: None };
+    let probe = vkback::shaderstore::data_home().unwrap_or_default().join("vkback").join(format!("dxil-probe{}", std::env::consts::EXE_SUFFIX));
+    let mut r = Args { dir: a[0].clone().into(), out: a[1].clone().into(), probe, jobs: 6, only: None, isa: None };
     let mut i = 2;
     while i < a.len() {
         let v = a.get(i + 1).ok_or(usage)?;

@@ -41,6 +41,16 @@ impl VulkanBackend {
                 self.base_images += 1;
             }
         }
+        // What vkCreateImage requires of every image; a driver given less may fault instead of
+        // refusing (NVIDIA divides by zero).
+        if extent.width == 0 || extent.height == 0 || extent.depth == 0 || layers == 0 {
+            return Err(format!("texture without a size: {desc:?}"));
+        }
+        let full_chain = 32 - extent.width.max(extent.height).max(extent.depth).leading_zeros();
+        if mips > full_chain {
+            self.note("texture with more levels than its size has (levels past the chain left out)", || format!("{}x{}x{} fmt {} levels {mips} -> {full_chain}", extent.width, extent.height, extent.depth, desc.format));
+            mips = full_chain;
+        }
         let tp = crate::tick::Tick::now();
         let props = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, fmt) }.optimal_tiling_features;
         self.pf("img:   of which format properties (vkGetPhysicalDeviceFormatProperties)", tp);
@@ -76,6 +86,15 @@ impl VulkanBackend {
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        // The device's word on this combination first: an image outside it is undefined to create.
+        let samples = vk::SampleCountFlags::from_raw(desc.samples.max(1));
+        match unsafe { self.d.instance.get_physical_device_image_format_properties(self.d.phys, fmt, ty, vk::ImageTiling::OPTIMAL, usage, flags) } {
+            Ok(p) if mips <= p.max_mip_levels && layers <= p.max_array_layers && p.sample_counts.contains(samples)
+                && extent.width <= p.max_extent.width && extent.height <= p.max_extent.height && extent.depth <= p.max_extent.depth => {}
+            r => {
+                return Err(format!("the device makes no such image: {fmt:?} {ty:?} {}x{}x{} levels {mips} layers {layers} samples {} usage {usage:?} flags {flags:?}: {r:?}", extent.width, extent.height, extent.depth, desc.samples));
+            }
+        }
         unsafe {
             let t0 = crate::tick::Tick::now();
             let image = self.d.dev.create_image(&ci, None).map_err(|e| format!("create_image {desc:?}: {e}"))?;

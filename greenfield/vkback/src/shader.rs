@@ -192,7 +192,7 @@ pub fn tools_fingerprint(translate_dir: &std::path::Path, probe: &std::path::Pat
 /// so the callers refuse to start.
 pub fn cache_folder(translate_dir: &Path, probe: &Path) -> Result<(String, String), String> {
     let build = tools_fingerprint(translate_dir, probe).ok_or_else(|| format!("{} or {} cannot be read", translate_dir.display(), probe.display()))?;
-    let o = Command::new(translate_dir).arg("--fingerprint").output().map_err(|e| format!("{} --fingerprint: {e}", translate_dir.display()))?;
+    let o = tools::output(Command::new(translate_dir).arg("--fingerprint")).map_err(|e| format!("{} --fingerprint: {e}", translate_dir.display()))?;
     let said = String::from_utf8_lossy(&o.stdout).trim().to_owned();
     if !o.status.success() || said.is_empty() || !said.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("{} does not answer --fingerprint (built before 2026-11-28? rebuild greenfield/vkback/translate): {}", translate_dir.display(), String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("no output")));
@@ -307,7 +307,7 @@ fn samplers_len(m: &serde_json::Value) -> u32 {
     m["static_samplers"].as_u64().unwrap_or(0) as u32
 }
 
-mod tools;
+pub(crate) mod tools;
 pub use tools::{Containers, Mem, ToolSet, Tools, DB_ERRORS};
 
 #[cfg(test)]

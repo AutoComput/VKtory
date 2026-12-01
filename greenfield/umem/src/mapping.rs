@@ -152,14 +152,16 @@ impl Memory {
         };
         let id = st.next_block;
         st.next_block += 1;
-        let fds: Vec<i32> = extents.iter().map(|x| st.chunks[&x.chunk].fd).collect();
+        let fds: Vec<crate::os::Fd> = extents.iter().map(|x| st.chunks[&x.chunk].fd).collect();
         let claim = st.claim(vec![(addr, end)], extents.iter().map(|x| x.chunk).collect());
         drop(held);
         drop(st);
 
         let mut mapped = 0;
-        let mut res = Ok(());
-        for (x, &fd) in extents.iter().zip(&fds) {
+        // The whole range is made ready first: the caller's allocation there is replaced as one
+        // (`os::prepare`), whatever number of extents the block has.
+        let mut res = unsafe { crate::os::prepare(addr, len as usize) }.map_err(Error::Os);
+        for (x, &fd) in extents.iter().zip(&fds).take_while(|_| res.is_ok()) {
             if let Err(e) = unsafe { map_fd(fd, x.chunk_off, x.len, addr + x.block_off as usize, prot.bits()) } {
                 res = Err(e);
                 break;
@@ -189,8 +191,11 @@ impl Memory {
             let c = &st.chunks[&x.chunk];
             let (memory, memory_offset) = (c.memory, x.chunk_off);
             let t = (addr + x.block_off as usize) as u64;
-            let w = st.windows[&(t >> WIN_SHIFT)];
-            let (buffer, buffer_offset, device_address) = (w.buffer, t & (WIN_SIZE - 1), w.da + (t & (WIN_SIZE - 1)));
+            // In its sparse window, or (outside the windows, `bindable`) in the chunk's own buffer.
+            let (buffer, buffer_offset, device_address) = match st.windows.get(&(t >> WIN_SHIFT)).filter(|_| crate::bindable(t >> WIN_SHIFT)) {
+                Some(w) => (w.buffer, t & (WIN_SIZE - 1), w.da + (t & (WIN_SIZE - 1))),
+                None => (c.buffer, x.chunk_off, c.device_address + x.chunk_off),
+            };
             out.push(Extent { block_offset: x.block_off, len: x.len, memory, memory_offset, buffer, buffer_offset, device_address });
         }
         st.blocks.get_mut(&id).unwrap().extents = extents;
@@ -200,11 +205,12 @@ impl Memory {
     /// Step 2 and 3 of the mapping operations: mmap each piece `(dst, len, chunk, chunk_off, fd)`
     /// read-write (`cpu`; a GPU-only view maps nothing), then enter the ones mapped (in order, up to the
     /// first failure) and drop the claim.
-    fn map_pieces(&self, block: u64, pieces: &[(usize, u64, u32, u64, i32)], claim: Claim, pool: bool, cpu: bool) -> Result<()> {
+    fn map_pieces(&self, block: u64, pieces: &[(usize, u64, u32, u64, crate::os::Fd)], claim: Claim, pool: bool, cpu: bool) -> Result<()> {
         let mut res = Ok(());
         let mut mapped = if cpu { 0 } else { pieces.len() };
         for &(dst, len, _, chunk_off, fd) in pieces.iter().take_while(|_| cpu) {
-            if let Err(e) = unsafe { map_fd(fd, chunk_off, len, dst, libc::PROT_READ | libc::PROT_WRITE) } {
+            let r = if pool { unsafe { crate::os::map_fd_paged(fd, chunk_off, len, dst, crate::os::PROT_RW) }.map_err(Error::Os) } else { unsafe { map_fd(fd, chunk_off, len, dst, crate::os::PROT_RW) } };
+            if let Err(e) = r {
                 res = Err(e);
                 break;
             }
@@ -329,8 +335,8 @@ impl Memory {
         let mut res = Ok(());
         for (a, b) in parts {
             let _t = crate::span!("sys mprotect");
-            if unsafe { libc::mprotect(a as *mut _, b - a, prot.bits()) } != 0 {
-                res = Err(os_err());
+            if let Err(e) = unsafe { crate::os::protect(a, b - a, prot.bits()) } {
+                res = Err(Error::Os(e));
                 break;
             }
         }
@@ -354,18 +360,12 @@ impl Memory {
             };
             let n = (out.len() - done).min(ms + m.len as usize - a);
             let off = m.chunk_off + (a - ms) as u64;
-            let (base, pre) = (off / PAGE * PAGE, (off % PAGE) as usize);
             let fd = st.chunks[&m.chunk].fd;
             let _t = crate::span!("sys read_backing");
-            // SAFETY: a fresh read-only mapping of our own chunk, unmapped below.
-            let p = unsafe { libc::mmap(std::ptr::null_mut(), n + pre, libc::PROT_READ, libc::MAP_SHARED, fd, base as libc::off_t) };
-            if p == libc::MAP_FAILED {
+            let dst = out[done..].as_mut_ptr();
+            // SAFETY: `n` bytes of our own chunk, through a temporary view of it (`os::peek`).
+            if !unsafe { crate::os::peek(fd, off, n, |p| std::ptr::copy_nonoverlapping(p, dst, n)) } {
                 return Err(os_err());
-            }
-            // SAFETY: `n` bytes from `pre` on lie in the mapping just made.
-            unsafe {
-                std::ptr::copy_nonoverlapping((p as *const u8).add(pre), out.as_mut_ptr().add(done), n);
-                libc::munmap(p, n + pre);
             }
             done += n;
         }
