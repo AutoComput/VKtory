@@ -7,7 +7,7 @@
 #   (moving lines around to get under a count is not a split). Never raise its count.
 # - COUNT PATH -- reason: an exception. One responsibility that is too large to split, with the
 #   reason it cannot be split; the maintainer approves each one.
- 4254 greenfield/vkback/src/lib.rs
+ 4027 greenfield/vkback/src/lib.rs
  2417 crates/victory-gpu/src/watch.rs
- 2521 crates/victory-hle/src/modules/xmem.rs
+ 2455 crates/victory-hle/src/modules/xmem.rs
  1820 crates/victory-hle/src/modules/dstorage.rs
