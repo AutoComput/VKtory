@@ -55,6 +55,8 @@ pub(crate) struct Policy {
     wet_why: [u64; 6],
     pub(crate) copied: u64,
     pub(crate) let_go: u64,
+    /// Copies made equal to written host pages, and the calls that did it (`carry`).
+    pub(crate) refreshed: [u64; 2],
 }
 
 /// `VKB_VRAM_COPY` (ab, default on where title memory is host memory: Windows; `0` = no copies).
@@ -63,13 +65,22 @@ fn on() -> bool {
     *ON.get_or_init(|| crate::envc!("VKB_VRAM_COPY").ok().map_or(cfg!(windows), |v| v.trim() != "0"))
 }
 
-/// `VKB_VRAM_COPY=3` (study, wrong on purpose): buffers the GPU writes through unordered views get
+/// `VKB_VRAM_COPY=3` (study, wrong on purpose; `5` = with `carry`): buffers the GPU writes through unordered views get
 /// copies too, as if it only read them. What it writes then stays in VRAM: the title's CPU reads
 /// the bytes from before the copy, and a CPU write there drops what the GPU wrote. For measuring
 /// what the frame costs with those buffers in VRAM.
 pub(crate) fn study() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::envc!("VKB_VRAM_COPY").is_ok_and(|v| v.trim() == "3"))
+    *ON.get_or_init(|| crate::envc!("VKB_VRAM_COPY").is_ok_and(|v| matches!(v.trim(), "3" | "5")))
+}
+
+/// `VKB_VRAM_COPY=2`: a copy stays when the CPU writes its block. Each write report makes the copy
+/// equal to the host pages again before the lists that follow it run (umem `shadow_refresh`), and
+/// the PE side guards the block again as it takes the report, so the next write is told too. A
+/// block the CPU writes every frame and the GPU reads is then read from VRAM all the same.
+pub(crate) fn carry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envc!("VKB_VRAM_COPY").is_ok_and(|v| matches!(v.trim(), "2" | "5")))
 }
 
 fn blocks_of(addr: u64, len: u64) -> std::ops::Range<u64> {
@@ -182,7 +193,7 @@ impl Policy {
             let mut take: Vec<(u64, u8)> = Vec::new();
             while take.len() < PER_TICK {
                 let Some(&(t, b)) = self.due.front() else { break };
-                if now.duration_since(t) < QUIET {
+                if now.duration_since(t) < if carry() { QUIET / 8 } else { QUIET } {
                     break;
                 }
                 self.due.pop_front();
@@ -230,8 +241,8 @@ impl Policy {
                     St::Hot(_) => h += 1,
                 }
             }
-            return Some(format!("vram copies: blocks copied {c} ({} MB), watched {w}, written lately {h}, GPU-written {} ({}); copies made {} let go {}",
-                c * PAGE >> 20, self.wet.len(), Self::WHY.iter().zip(self.wet_why).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", "), self.copied, self.let_go));
+            return Some(format!("vram copies: blocks copied {c} ({} MB), watched {w}, written lately {h}, GPU-written {} ({}); copies made {} let go {} refreshed {} in {} calls",
+                c * PAGE >> 20, self.wet.len(), Self::WHY.iter().zip(self.wet_why).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", "), self.copied, self.let_go, self.refreshed[0], self.refreshed[1]));
         }
         None
     }
@@ -264,6 +275,14 @@ impl crate::VulkanBackend {
     pub(crate) fn vc_written(&mut self, ranges: &[(u64, u64)]) {
         let Some(t) = self.tm.as_ref() else { return };
         let r: Vec<(usize, u64)> = ranges.iter().map(|&(a, l)| (a as usize, l)).collect();
+        if carry() {
+            let n = t.m.shadow_refresh(&r);
+            if n != 0 {
+                self.vc.refreshed[0] += n;
+                self.vc.refreshed[1] += 1;
+            }
+            return;
+        }
         t.m.shadow_demote(&r);
         self.vc.written(ranges, &|a| t.backing(a));
     }

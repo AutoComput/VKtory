@@ -299,6 +299,39 @@ impl Memory {
         (before - st.shadow.blocks.len()) as u64
     }
 
+    /// The CPU wrote the blocks the title ranges `ranges` touch, through any of their addresses: the
+    /// copies those blocks have are made equal to the host pages again. The call returns once they
+    /// are, so GPU work submitted after it reads what the host pages held when it was made. A write
+    /// that comes while it runs must be told again (the caller guards the blocks before it calls).
+    /// A block whose copy cannot be made equal loses it. Returns the copies made equal.
+    pub fn shadow_refresh(&self, ranges: &[(usize, u64)]) -> u64 {
+        let mut st = self.lock_state();
+        if st.shadow.blocks.is_empty() { return 0; }
+        let mut keys: Vec<(u32, u64)> = Vec::new();
+        for &(start, len) in ranges {
+            let mut a = (start as u64 / BLOCK * BLOCK) as usize;
+            while (a as u64) < start as u64 + len {
+                let key = st.maps.range(..=a).next_back().filter(|(&ms, m)| a < ms + m.len as usize)
+                    .map(|(&ms, m)| (m.chunk, (m.chunk_off + (a - ms) as u64) / BLOCK * BLOCK));
+                if let Some(key) = key.filter(|k| st.shadow.blocks.contains_key(k)) { keys.push(key); }
+                a += BLOCK as usize;
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.is_empty() { return 0; }
+        let copies: Vec<_> = keys.iter().map(|k| {
+            let e = &st.shadow.blocks[k];
+            (st.chunks[&k.0].buffer, k.1, st.shadow.slabs[e.slab as usize].buffer, u64::from(e.slot) * BLOCK)
+        }).collect();
+        // SAFETY: the chunk buffers and the slab buffers are live while the state lock is held.
+        if unsafe { self.shadow_copy(&mut st, &copies) } { return keys.len() as u64; }
+        let _after = self.send_after();
+        for key in keys { self.shadow_drop(&mut st, key); }
+        st.stats.shadow_blocks = st.shadow.blocks.len() as u64;
+        0
+    }
+
     /// Teardown (the device is idle).
     pub(crate) unsafe fn shadow_destroy(&self, st: &mut State) {
         if let Some((pool, _, fence)) = st.shadow.cmd.take() {
