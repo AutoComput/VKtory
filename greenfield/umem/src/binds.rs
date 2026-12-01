@@ -520,6 +520,12 @@ impl Memory {
                     let _t = crate::span!("bind flush: vkQueueBindSparse");
                     unsafe { self.device.queue_bind_sparse(self.sparse_queue, &bi, vk::Fence::null()) }
                 };
+                if r == Err(vk::Result::ERROR_DEVICE_LOST) {
+                    // The process ends in `finish_bind`: what the driver says about the loss goes out first.
+                    if let Some(f) = self.fault_report(&|_| None) {
+                        self.log(&format!("umem: device lost at a bind flush: {f}"));
+                    }
+                }
                 o.finish_bind(b.n, b.sent, r);
                 bindlog::flushed(infos.len(), b.n, b.after, b.queued, b.sent);
             }
