@@ -190,10 +190,7 @@ struct Presenter {
     held_full: bool,
     /// The line's pixels, read by the blend draw (rewritten only once `fence` says the last
     /// present is done).
-    panel: Option<crate::dev::Buf>,
-    /// Panels a longer line outgrew: command buffers still in flight read them by address, so they
-    /// are freed with the presenter, not when replaced (a read of freed memory loses the device).
-    panels_outgrown: Vec<crate::dev::Buf>,
+    panel: line::Panel,
     /// The overlay's blend draw for the swapchain of the moment (none: it could not be made; the
     /// held frame is shown without the line, said once on stderr).
     blend: Option<blend::Blend>,
@@ -248,8 +245,7 @@ impl Presenter {
                 keep: true,
                 held: None,
                 held_full: false,
-                panel: None,
-                panels_outgrown: Vec::new(),
+                panel: line::Panel::default(),
                 blend: None,
                 scale: match scale::Scale::new(d) {
                     Ok(s) => Some(s),
@@ -839,14 +835,7 @@ impl Drop for Presenter {
                 // Its command buffer with it.
                 self.dev.destroy_command_pool(self.pool, None);
             }
-            for b in self.panels_outgrown.drain(..) {
-                self.dev.destroy_buffer(b.buf, None);
-                self.dev.free_memory(b.mem, None);
-            }
-            if let Some(b) = self.panel.take() {
-                self.dev.destroy_buffer(b.buf, None);
-                self.dev.free_memory(b.mem, None);
-            }
+            self.panel.free(&self.dev);
             // `win` goes after this (on X: our child window and connection).
         }
     }
