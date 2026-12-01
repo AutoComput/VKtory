@@ -137,11 +137,18 @@ fn live_title_block(b: usize) -> bool {
 /// planes: guarded, read-only and never faulting while the video played, b3/b5), and [`open`]
 /// then opens and notes every view, the texture's own among them. Returns the guarded blocks
 /// whose other views could not all be made read-only: a write through those would not be seen,
-/// so the caller tells them as written until they can be ([`cover`]: "not clean").
-fn live_protect(g: &mut Guards, covers: &mut BTreeMap<usize, usize>, blocks: impl Iterator<Item = usize>) -> Vec<usize> {
+/// so the caller tells them as written until they can be ([`cover`]: "not clean"); and the
+/// blocks left out because the kernel writes them or a remapping changes them now, which the
+/// caller keeps in `LiveGuards::rearm` to guard at a later batch.
+fn live_protect(
+    g: &mut Guards,
+    covers: &mut BTreeMap<usize, usize>,
+    blocks: impl Iterator<Item = usize>,
+) -> (Vec<usize>, Vec<usize>) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let busy = |b: usize| g.kernel.iter().chain(&g.changing).any(|&(from, to)| from <= b && b < to);
     let asked: Vec<usize> = blocks.collect();
+    let held_off: Vec<usize> = asked.iter().copied().filter(|&b| !g.protected.contains(b) && busy(b)).collect();
     let todo: Vec<usize> =
         asked.iter().copied().filter(|&b| !g.protected.contains(b) && !busy(b) && live_title_block(b)).collect();
     let set = |from: usize, to: usize| {
@@ -176,7 +183,16 @@ fn live_protect(g: &mut Guards, covers: &mut BTreeMap<usize, usize>, blocks: imp
         }
         i = k;
     }
-    live_cover(g, covers, &asked)
+    (live_cover(g, covers, &asked), held_off)
+}
+
+/// A kernel write ([`super::kernel_writing`]) ends: `kernel[i]`, its blocks, goes, and they are
+/// noted written. A batch that took them while the kernel wrote told part of what it reads and
+/// left them unguarded (busy, [`live_protect`]); this note tells the whole of it and has them
+/// guarded again at the next batch.
+pub(super) fn kernel_write_ended(kernel: &mut Vec<(usize, usize)>, i: usize) {
+    let (first, last) = kernel.swap_remove(i);
+    live_note(first * BLOCK, (last - first) * BLOCK);
 }
 
 /// [`cover`] for vkback's blocks (in order): the other views of those of them that are guarded
@@ -224,15 +240,22 @@ fn live_cover(g: &mut Guards, covers: &mut BTreeMap<usize, usize>, blocks: &[usi
     uncovered
 }
 
+/// Set in a guard request's length: stop guarding the range.
+const UNGUARD: u64 = 1 << 63;
+/// Set in a guard request's length: tell the range's blocks as written once they are guarded, so
+/// vkback knows when the guard is up (`vkback::vramcopy`: a copy taken after that report misses
+/// no write). A block guarded at once is told with the next batch that takes the writes; one
+/// put off (`LiveGuards::rearm`) is told when it is guarded ([`live_take_written`]).
+const REPORT: u64 = 1 << 62;
+
 /// vkback's guard requests: (start, length) ranges to guard, or to stop guarding with
-/// `length | 1 << 63`.
+/// `length | UNGUARD`; `length | REPORT` asks for a report once the guard is up.
 ///
 /// shortcut: a write between vkback's first fill (when the GPU runs it) and the guard going up
 /// here is not seen until the next write. Counting each new range as written closed that, but
 /// filled every texture twice: the title places thousands of textures anew a second during the
-/// intro (tex-r3: 7.6 s of refills per 5 s).
+/// intro (tex-r3: 7.6 s of refills per 5 s). The texture watch asks without `REPORT`.
 pub(crate) fn live_guard(ranges: &[(u64, u64)]) {
-    const UNGUARD: u64 = 1 << 63;
     if ranges.is_empty() {
         return;
     }
@@ -242,10 +265,11 @@ pub(crate) fn live_guard(ranges: &[(u64, u64)]) {
     let reading = title_memory_reading_now();
     let mut g = guards();
     let mut l = live();
-    let mut fresh = vec![];
+    let (mut fresh, mut report) = (vec![], BTreeSet::new());
     for &(a, n) in ranges {
         let unguard = n & UNGUARD != 0;
-        let (a, n) = (a as usize, (n & !UNGUARD) as usize);
+        let tell = n & REPORT != 0;
+        let (a, n) = (a as usize, (n & !(UNGUARD | REPORT)) as usize);
         for b in a / BLOCK..a.saturating_add(n).div_ceil(BLOCK) {
             if unguard {
                 if let Some(c) = l.blocks.get_mut(&b) {
@@ -257,6 +281,9 @@ pub(crate) fn live_guard(ranges: &[(u64, u64)]) {
             } else {
                 *l.blocks.entry(b).or_default() += 1;
                 fresh.push(b);
+                if tell {
+                    report.insert(b);
+                }
             }
         }
     }
@@ -284,15 +311,22 @@ pub(crate) fn live_guard(ranges: &[(u64, u64)]) {
         let _ = began;
     }
     if reading.is_some() {
-        let uncovered = live_protect(&mut g, &mut l.covers, fresh.into_iter());
-        live_written().extend(uncovered.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK)));
+        let (uncovered, held_off) = live_protect(&mut g, &mut l.covers, fresh.into_iter());
+        for b in &held_off {
+            report.remove(b);
+        }
+        l.rearm.extend(held_off);
+        live_written().extend(uncovered.into_iter().chain(report).map(|b| (b * BLOCK, (b + 1) * BLOCK)));
     } else {
+        // Told when they are guarded, as every block guarded from `rearm` is.
         l.rearm.extend(fresh);
     }
 }
 
 /// What was written since the last batch (merged ranges), with vkback's blocks among it guarded
-/// again first: a write after this faults anew and goes with a later batch.
+/// again first: a write after this faults anew and goes with a later batch. Blocks put off
+/// before (`LiveGuards::rearm`) and guarded now are told too: they were open until now, and a
+/// write to them in that time was told by nothing else.
 pub(crate) fn live_take_written() -> Vec<(usize, usize)> {
     if !LIVE_ON.load(std::sync::atomic::Ordering::Relaxed) {
         return vec![];
@@ -312,16 +346,24 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize)> {
             _ => merged.push((s, e)),
         }
     }
-    let mut want: BTreeSet<usize> = std::mem::take(&mut l.rearm);
+    // Blocks vkback let go of meanwhile are left as they are.
+    let rearmed: BTreeSet<usize> = std::mem::take(&mut l.rearm).into_iter().filter(|b| l.blocks.contains_key(b)).collect();
+    let mut want = rearmed.clone();
+    // The blocks the ranges below tell already.
+    let mut told = BTreeSet::new();
     let mut through_other_views = vec![];
     for &(s, e) in &merged {
-        want.extend(l.blocks.range(s / BLOCK..e.div_ceil(BLOCK)).map(|(&b, _)| b));
+        for (&b, _) in l.blocks.range(s / BLOCK..e.div_ceil(BLOCK)) {
+            want.insert(b);
+            told.insert(b);
+        }
         // Written through another view of a vkback block's pages (the Bink planes: the title writes
         // them at title-0x600000000, b8): that block's bytes changed, and the view that was
         // written is open now; guarding the block again covers it again, as the D3D12 path's next
         // refresh of the texture does (`protect` -> `cover`).
         for (_, &b) in l.covers.range(s / BLOCK..e.div_ceil(BLOCK)) {
-            if l.blocks.contains_key(&b) && want.insert(b) {
+            if l.blocks.contains_key(&b) && told.insert(b) {
+                want.insert(b);
                 through_other_views.push((b * BLOCK, (b + 1) * BLOCK));
             }
         }
@@ -333,8 +375,17 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize)> {
         // Blocks with a view left writable: told as written with the next batch too.
         #[cfg(feature = "diagnostics")]
         crate::vklive::LIVE_WAITS[7].fetch_add(want.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        let uncovered = live_protect(&mut g, &mut l.covers, want.into_iter());
+        let (uncovered, held_off) = live_protect(&mut g, &mut l.covers, want.into_iter());
         live_written().extend(uncovered.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK)));
+        // Put off again while the kernel writes them or a remapping changes them; told once
+        // they are guarded (a kernel write's end notes its blocks written as well).
+        let held_off: BTreeSet<usize> = held_off.into_iter().collect();
+        for &b in rearmed.difference(&told) {
+            if !held_off.contains(&b) {
+                merged.push((b * BLOCK, (b + 1) * BLOCK));
+            }
+        }
+        l.rearm.extend(held_off);
     } else {
         // A remapping is under way: protecting now could outlive its note; next batch.
         l.rearm = want;
@@ -398,5 +449,99 @@ mod tests {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ });
             VirtualFree(private as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    /// The tests below take the written ranges, which are one list for the process: one at a time.
+    static TAKING: Mutex<()> = Mutex::new(());
+
+    /// A view of one block of a fresh pagefile section, read-write.
+    fn one_block_view() -> usize {
+        // SAFETY: a pagefile section of one block, mapped read-write; the test unmaps it ([`let_go`]).
+        let view = unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null());
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCK).Value as usize
+        };
+        assert_ne!(view, 0);
+        view
+    }
+
+    fn let_go(view: usize) {
+        {
+            let mut l = live();
+            l.blocks.remove(&(view / BLOCK));
+            l.rearm.remove(&(view / BLOCK));
+        }
+        title_memory_unmapping(view, BLOCK);
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+    }
+
+    /// Takes the written ranges until block `view` is read-only (a remapping elsewhere in the process
+    /// may put a take off); what those takes told.
+    fn take_until_guarded(view: usize) -> Vec<(usize, usize)> {
+        let mut told = vec![];
+        for _ in 0..1000 {
+            told.extend(live_take_written());
+            if protection(view) == PAGE_READONLY {
+                return told;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("block {view:#x} never guarded");
+    }
+
+    fn tells(told: &[(usize, usize)], view: usize) -> bool {
+        told.iter().any(|&(s, e)| s <= view && view + BLOCK <= e)
+    }
+
+    /// A block put off at a batch (a remapping was under way) is told when a later batch guards it:
+    /// it was writable until then.
+    #[test]
+    fn live_blocks_guarded_from_rearm_are_told() {
+        let _one = TAKING.lock().unwrap_or_else(|e| e.into_inner());
+        let view = one_block_view();
+        LIVE_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut l = live();
+            l.blocks.insert(view / BLOCK, 1);
+            l.rearm.insert(view / BLOCK);
+        }
+        let told = take_until_guarded(view);
+        assert!(tells(&told, view), "{told:x?}");
+        let_go(view);
+    }
+
+    /// A block the kernel writes while a batch takes the writes is told (with part of the read in it)
+    /// and kept to guard later; the end of the kernel's write tells it again, and the batch after
+    /// that guards it.
+    #[test]
+    fn live_kernel_writes_put_their_blocks_off_and_tell_them_at_the_end() {
+        let _one = TAKING.lock().unwrap_or_else(|e| e.into_inner());
+        let view = one_block_view();
+        LIVE_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        live().blocks.insert(view / BLOCK, 1);
+        let reading = super::super::kernel_writing(view, BLOCK);
+        live_note(view + 8, 4);
+        let told = live_take_written();
+        assert!(tells(&told, view), "{told:x?}");
+        assert_eq!(protection(view), PAGE_READWRITE, "the kernel writes it");
+        assert!(live().rearm.contains(&(view / BLOCK)), "kept to guard later");
+        drop(reading);
+        let told = take_until_guarded(view);
+        assert!(tells(&told, view), "{told:x?}");
+        let_go(view);
+    }
+
+    /// A request with `REPORT` is told once the block is guarded.
+    #[test]
+    fn live_requests_with_report_are_told_once_guarded() {
+        let _one = TAKING.lock().unwrap_or_else(|e| e.into_inner());
+        let view = one_block_view();
+        live_guard(&[(view as u64, BLOCK as u64 | REPORT)]);
+        let told = take_until_guarded(view);
+        assert!(tells(&told, view), "{told:x?}");
+        live_guard(&[(view as u64, BLOCK as u64 | UNGUARD)]);
+        let_go(view);
     }
 }

@@ -1857,7 +1857,7 @@ impl Drop for KernelWrite {
         }
         let mut g = guards();
         if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
-            g.kernel.swap_remove(i);
+            live::kernel_write_ended(&mut g.kernel, i);
         }
     }
 }
