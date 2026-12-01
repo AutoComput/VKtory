@@ -475,6 +475,20 @@ umem fault passed on: {} {at:#x} ours {ours} state {:#x} protect {:#x} type {:#x
             o.recent.push_back((mono_ns(), at, len, new.is_some()));
         }
         let over: Vec<usize> = o.views.range(..end).rev().take_while(|(&s, v)| s + v.len > at).map(|(&s, _)| s).collect();
+        // The views there show these very bytes already (two threads showed the same pages): nothing
+        // to change, and no moment in which another thread's access would find them gone.
+        if let Some((fd, off, prot)) = new {
+            let mut next = at;
+            let same = over.iter().rev().all(|&s| {
+                let v = &o.views[&s];
+                let fits = s == next && v.fd == fd && v.prot == prot && v.off == off + (s - at) as u64;
+                next = s + v.len;
+                fits
+            });
+            if same && next == end {
+                return Ok(());
+            }
+        }
         let mut rest = Vec::new();
         let (mut lo, mut hi) = (at, end);
         // Pages of the remainders whose protection differs from their view's (the caller's write
@@ -676,6 +690,11 @@ umem fault passed on: {} {at:#x} ours {ours} state {:#x} protect {:#x} type {:#x
                 for i in 0..2000 {
                     map_fd(fd, (2 << 20) + (i % 16) * 4096, 4096, at + 0x8_0000, PROT_RW).unwrap();
                 }
+                // The same pages shown again where they are: nothing is unmapped.
+                map_fd_paged(fd, 0, 1 << 20, at + (1 << 20), PROT_RW).unwrap();
+                let first = os().views.range(at + (1 << 20)..).next().map(|(&s, v)| (s, v.len));
+                map_fd_paged(fd, 0, 1 << 20, at + (1 << 20), PROT_RW).unwrap();
+                assert_eq!(os().views.range(at + (1 << 20)..).next().map(|(&s, v)| (s, v.len)), first);
                 stop.store(true, SeqCst);
                 assert!(t.join().unwrap() > 0);
                 map_none(at, 2 << 20);
