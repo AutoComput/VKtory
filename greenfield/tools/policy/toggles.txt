@@ -100,6 +100,7 @@ VKB_WATCH_SAVE         debug  save a watched op's bindless views and images (dum
 VKB_WATCH_SHADER       debug
 VKB_WINDOW             tune   collect window
 UMEM_FAULT_LOG         debug  1 = a line for each fault in title memory that umem's handler passes on, with the recent mapping changes around its address (Windows, umem os.rs)
+UMEM_SHADOW_MB         tune   the VRAM that copies of read-only title blocks may take, in MiB (default 4096 on Windows, 0 elsewhere; 0 = no copies; umem shadow.rs)
 UMEM_TIMELINE          debug  1 = title memory mapping timeline: each hole a reader meets (texture fills, buffer views) is classed never mapped / after an unmap / race, with delays, in the stats line (umem timeline.rs, memtimeline)
 UMEM_BINDLOG           debug  umem sparse bind log (device-loss study, bindlog.rs)
 UMEM_MEMREPORT         debug  device memory by owner in the memory line (VRAM study, memreport.rs)

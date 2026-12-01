@@ -18,6 +18,7 @@ pub mod switches;
 mod mapping;
 pub mod loud;
 pub mod os;
+mod shadow;
 pub mod timeline;
 
 use ash::vk;
@@ -203,6 +204,10 @@ pub struct Budget {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
+    /// `shadow`: blocks with a VRAM copy now, copies made and let go so far.
+    pub shadow_blocks: u64,
+    pub shadow_copied: u64,
+    pub shadow_dropped: u64,
     pub spills: u64,
     /// `UMEM_LAZY_UNBIND`: unview ranges left bound on the GPU, and stale ranges unbound later
     /// (their chunk range freed). Replaced by a later bind: the difference, roughly.
@@ -249,6 +254,8 @@ struct Chunk {
     device_address: u64,
     free: FreeList,
     dedicated: bool,
+    /// Blocks of it that have a VRAM copy (`shadow`).
+    shadowed: u32,
 }
 
 struct ExtentState { block_off: u64, len: u64, chunk: u32, chunk_off: u64 }
@@ -336,6 +343,8 @@ struct State {
     /// The caller's own address space (start -> end, merged; [`Memory::host_range`]): never a title
     /// address, so no shader reaches it and the title window need not hold it.
     host: BTreeMap<usize, usize>,
+    /// VRAM copies of blocks the GPU only reads (`shadow`).
+    shadow: shadow::Shadow,
 }
 
 impl State {
@@ -365,7 +374,7 @@ impl State {
         State { next_block: 0, next_chunk: 0, blocks: HashMap::new(), maps: BTreeMap::new(), chunks: HashMap::new(),
             pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), pending_ranges: BTreeMap::new(), graveyard: Vec::new(),
             by_kind: Default::default(), stats: Stats::default(),
-            busy: BTreeMap::new(), busy_chunks: HashMap::new(), stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new() }
+            busy: BTreeMap::new(), busy_chunks: HashMap::new(), stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new(), shadow: Default::default() }
     }
 }
 
@@ -386,6 +395,8 @@ pub struct Memory {
     /// VK_KHR_present_id and VK_KHR_present_wait enabled with their features (full_features, offered).
     present_wait: bool,
     sparse_queue: vk::Queue,
+    /// A second queue of the binds' family and that family (`shadow`: its copies wait for nothing the binds wait for).
+    copy_queue: Option<(vk::Queue, u32)>,
     /// Binds ordered against the reader's GPU work (`binds`).
     order: binds::Order,
     device_bias: std::sync::atomic::AtomicU64,
@@ -544,8 +555,10 @@ impl Memory {
             let bind_qf = qfs.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
                 && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)).map(|i| i as u32);
             let mut qci = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
+            let prio2 = [1.0f32; 2];
+            let two = bind_qf.is_some_and(|b| qfs[b as usize].queue_count >= 2);
             if let Some(b) = bind_qf {
-                qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(b).queue_priorities(&prio));
+                qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(b).queue_priorities(if two { &prio2 } else { &prio }));
             }
             let feats = vk::PhysicalDeviceFeatures::default()
                 .sparse_binding(sparse_ok).sparse_residency_buffer(sparse_ok);
@@ -642,6 +655,7 @@ impl Memory {
                 Some(b) => device.get_device_queue(b, 0),
                 None => return Err(Error::Setup("no queue family for sparse binds".into())),
             };
+            let copy_queue = bind_qf.filter(|_| two).map(|b| (device.get_device_queue(b, 1), b));
             let order = binds::Order::new(&device)?;
             let mp = instance.get_physical_device_memory_properties(pdev);
             type F = vk::MemoryPropertyFlags;
@@ -683,7 +697,7 @@ impl Memory {
                 fdx,
                 #[cfg(windows)]
                 host_type,
-                queue_family: qf, has_budget, capture_replay, present_wait, sparse_queue, order, device_bias: 0.into(),
+                queue_family: qf, has_budget, capture_replay, present_wait, sparse_queue, copy_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(),
             };
@@ -955,7 +969,7 @@ impl Memory {
         bindlog::line(format_args!("chunk new {id} mem={:#x} buf={:#x} da={da:#x} size={size:#x} {kind:?}",
             vk::Handle::as_raw(memory), vk::Handle::as_raw(buffer)));
         st.chunks.insert(id, Chunk { kind, memory, buffer, fd, size, device_address: da,
-            free: FreeList::new(size), dedicated });
+            free: FreeList::new(size), dedicated, shadowed: 0 });
         st.by_kind[kind.index()].push(id);
         self.held[kind.index()].fetch_add(size, Relaxed);
         st.stats.chunks_created += 1;
@@ -964,6 +978,8 @@ impl Memory {
 
     unsafe fn destroy_chunk(&self, st: &mut State, id: u32) {
         self.unbind_stale(st, id, 0, u64::MAX);
+        let size = st.chunks.get(&id).map_or(0, |c| c.size);
+        self.shadow_drop_range(st, id, 0, size);
         if let Some(c) = st.chunks.remove(&id) {
             bindlog::line(format_args!("chunk dead {id} da={:#x} size={:#x}", c.device_address, c.size));
             self.bury(st, c.fd, c.buffer, c.memory);
@@ -1062,6 +1078,7 @@ impl Memory {
 
     unsafe fn free_piece(&self, st: &mut State, id: u32, off: u64, len: u64) {
         self.unbind_stale(st, id, off, off + len);
+        self.shadow_drop_range(st, id, off, len);
         let c = st.chunks.get_mut(&id).unwrap();
         c.free.free(off, len);
         let empty = c.free.free_bytes() == c.size;
@@ -1151,6 +1168,7 @@ impl Memory {
         }
         crate::timeline::mapped(start as u64, len);
         if bind {
+            self.shadow_drop_range(st, chunk, chunk_off, len);
             let c = &st.chunks[&chunk];
             let mem = c.memory;
             let _q = crate::span!("book queue_bind");
@@ -1178,6 +1196,7 @@ impl Memory {
             st.blocks.get_mut(&m.block).unwrap().mappings.remove(&ms);
             let me = ms + m.len as usize;
             removed.push((ms.max(s), (me.min(e) - ms.max(s)) as u64, m.cpu));
+            self.shadow_unview(st, m.chunk, m.chunk_off + (ms.max(s) - ms) as u64, (me.min(e) - ms.max(s)) as u64, ms.max(s));
             crate::timeline::unmapped(ms.max(s) as u64, (me.min(e) - ms.max(s)) as u64);
             if unbind {
                 let (from, to) = (ms.max(s), me.min(e));
@@ -1426,6 +1445,7 @@ impl Drop for Memory {
             for id in ids { self.destroy_chunk(&mut st, id); }
             self.device.device_wait_idle().ok();
             self.reap_all(&mut st);
+            self.shadow_destroy(&mut st);
             for (_, w) in st.windows.drain() { self.device.destroy_buffer(w.buffer, None); }
             self.order.destroy(&self.device);
             drop(st);

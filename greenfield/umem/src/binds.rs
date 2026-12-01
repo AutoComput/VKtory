@@ -411,6 +411,16 @@ impl Memory {
         }
     }
 
+    /// The number of the last flush that ran on the GPU.
+    pub(crate) fn flushes_done(&self) -> u64 {
+        unsafe { self.device.get_semaphore_counter_value(self.order().tl) }.unwrap_or(0)
+    }
+
+    /// The number of the flush that carries the binds queued now (under the state lock).
+    pub(crate) fn next_flush(&self, st: &State) -> u64 {
+        self.order().taken.load(Ordering::Acquire) + u64::from(!st.pending.is_empty())
+    }
+
     /// Prepares a flush of the queued binds (`prepare`); `send` hands it to the sparse queue.
     pub(crate) fn flush_binds(&self, st: &mut State) { self.prepare(st, false) }
 
