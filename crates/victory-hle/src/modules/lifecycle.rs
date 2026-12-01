@@ -174,9 +174,47 @@ fn full_screen(parent: HWND, ex_style: u32, style: u32, x: i32, y: i32, width: i
         tracing::warn!(width, height, "no primary monitor size: the title window keeps the size it asked for");
         return (ex_style, style, x, y, width, height);
     }
+    if let Some((cw, ch)) = window_size() {
+        return framed(ex_style, style, cw.min(w), ch.min(h), w, h);
+    }
     let (ex, st) = borderless(ex_style, style);
     tracing::info!(width, height, to_width = w, to_height = h, "title window made borderless full screen on the primary monitor");
     (ex, st, 0, 0, w, h)
+}
+
+/// `VICTORY_WINDOW=<width>x<height>` (or `1` for 1280x720): the client size of a framed title window
+/// in place of the borderless full screen one.
+fn window_size() -> Option<(i32, i32)> {
+    static SIZE: std::sync::OnceLock<Option<(i32, i32)>> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| parse_window(&std::env::var("VICTORY_WINDOW").ok()?))
+}
+
+/// `1` or `<width>x<height>`. Pure, for testing.
+fn parse_window(text: &str) -> Option<(i32, i32)> {
+    let text = text.trim();
+    if text == "1" {
+        return Some((1280, 720));
+    }
+    let (w, h) = text.split_once(['x', 'X'])?;
+    let (w, h) = (w.trim().parse::<i32>().ok()?, h.trim().parse::<i32>().ok()?);
+    (w >= 320 && h >= 180).then_some((w, h))
+}
+
+/// A captioned window with a `cw` x `ch` client area, centred on a `w` x `h` primary monitor. What
+/// the title shows is scaled to it (vkback letterboxes).
+fn framed(ex_style: u32, style: u32, cw: i32, ch: i32, w: i32, h: i32) -> (u32, u32, i32, i32, i32, i32) {
+    let st = (style & !(wm::WS_POPUP | wm::WS_MAXIMIZE | wm::WS_MINIMIZE | wm::WS_THICKFRAME | wm::WS_MAXIMIZEBOX))
+        | wm::WS_CAPTION
+        | wm::WS_SYSMENU
+        | wm::WS_MINIMIZEBOX;
+    let mut r = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: cw, bottom: ch };
+    // SAFETY: `r` is a live rectangle; the styles are the ones the window is made with.
+    if unsafe { wm::AdjustWindowRectEx(&mut r, st, 0, ex_style) } == 0 {
+        r = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: cw, bottom: ch };
+    }
+    let (ow, oh) = (r.right - r.left, r.bottom - r.top);
+    tracing::info!(client_width = cw, client_height = ch, "title window made framed (VICTORY_WINDOW)");
+    (ex_style, st, ((w - ow) / 2).max(0), ((h - oh) / 2).max(0), ow, oh)
 }
 
 /// `style`/`ex_style` without frame, caption and edges, as a popup. Pure, for testing.
@@ -366,6 +404,15 @@ mod tests {
     use super::*;
 
     extern "system" fn noop(_: u8, _: *mut c_void) {}
+
+    #[test]
+    fn window_switch_takes_one_or_a_size() {
+        assert_eq!(parse_window("1"), Some((1280, 720)));
+        assert_eq!(parse_window(" 1920x1080 "), Some((1920, 1080)));
+        assert_eq!(parse_window("0"), None);
+        assert_eq!(parse_window("10x10"), None);
+        assert_eq!(parse_window("wide"), None);
+    }
 
     #[test]
     fn registrations_come_and_go() {

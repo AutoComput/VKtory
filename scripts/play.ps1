@@ -9,6 +9,7 @@
 # -GpuProf N  N seconds after the world shows, profile one frame's GPU time by pass and title pipeline
 #           (vkback gpuprof.rs: the lines go to vk.log)
 # -Console  the console the title sees: series-x (default; it renders 3840x2160) or series-s
+# -Window   a framed window with this client size (1920x1080; 1 = 1280x720) in place of borderless full screen
 # -Tables   the BCPack tables file (VICTORY_BCPACK_TABLES), when the variable is not set
 # -More     other switches (VKB_*, UMEM_*, VICTORY_*; greenfield/tools/policy/toggles.txt lists them)
 # Each start gets a run folder under %LOCALAPPDATA%\victory\runs with log.txt (the PE side) and vk.log (vkback).
@@ -21,6 +22,7 @@ param(
     [int]$Marks = 0,
     [int]$GpuProf = 0,
     [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x',
+    [string]$Window,
     [string]$Tables,
     [hashtable]$More = @{}
 )
@@ -97,6 +99,7 @@ $settings = @{
     # Its uniform buffers start on 64 bytes, its storage buffers on 16: constant views are storage buffers.
     VKB_CBV_SSBO              = '1'
 }
+if ($Window) { $settings.VICTORY_WINDOW = $Window }
 if ($Tables) { $settings.VICTORY_BCPACK_TABLES = (Resolve-Path $Tables).Path }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
