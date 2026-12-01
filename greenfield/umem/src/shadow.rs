@@ -26,7 +26,7 @@ pub(crate) const BLOCK: u64 = 64 << 10;
 /// VRAM is taken in pieces of this size.
 const SLAB: u64 = 64 << 20;
 const SLOTS: u32 = (SLAB / BLOCK) as u32;
-/// Blocks copied in one call (the state lock is held through the copy).
+/// Blocks copied in one submit (the state lock is held through the copy).
 const BATCH: usize = 512;
 
 /// `UMEM_SHADOW_MB` (tune, read once): the VRAM the copies may take, in MiB. Default 4096 where
@@ -156,9 +156,26 @@ impl Memory {
                 d.end_command_buffer(cb)?;
                 let cbs = [cb];
                 d.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence)?;
-                d.wait_for_fences(&[fence], true, 5_000_000_000)?;
-                d.reset_fences(&[fence])
             }
+            // A copy that takes long is still under way: it writes its slots until the fence
+            // signals, so the call waits for that (only an error is a failure, and frees them).
+            let began = std::time::Instant::now();
+            let mut told = false;
+            loop {
+                // SAFETY: `fence` belongs to this device and was just submitted with the copy.
+                match unsafe { d.wait_for_fences(&[fence], true, 5_000_000_000) } {
+                    Ok(()) => break,
+                    Err(vk::Result::TIMEOUT) if !told => {
+                        told = true;
+                        self.log(&format!("umem shadow: a copy of {} blocks is not done after 5 s; waiting for it", jobs.len()));
+                    }
+                    Err(vk::Result::TIMEOUT) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if told { self.log(&format!("umem shadow: the copy of {} blocks took {:.1} s", jobs.len(), began.elapsed().as_secs_f64())); }
+            // SAFETY: the fence has signalled; nothing else waits for it.
+            unsafe { d.reset_fences(&[fence]) }
         };
         match run() {
             Ok(()) => true,
@@ -323,35 +340,50 @@ impl Memory {
     /// are, so GPU work submitted after it reads what the host pages held when it was made. A write
     /// that comes while it runs must be told again (the caller guards the blocks before it calls).
     /// A block whose copy cannot be made equal loses it. Returns the copies made equal.
+    ///
+    /// At most `BATCH` blocks go in one copy, and the state lock is let go between copies: a
+    /// copy is the chunk block's bytes into its own slot, whatever addresses show it, and each
+    /// copy looks its blocks up again under the lock, so a block whose copy another thread let go
+    /// meanwhile (a remapping, a freed chunk) is left out, and a slot it let go rests until a bind
+    /// flush (`Shadow::resting`), so no other block has it yet.
     pub fn shadow_refresh(&self, ranges: &[(usize, u64)]) -> u64 {
         // Before the state lock: its drop sends binds and takes that lock itself.
         let _after = self.send_after();
-        let mut st = self.lock_state();
-        if st.shadow.blocks.is_empty() { return 0; }
         let mut keys: Vec<(u32, u64)> = Vec::new();
-        for &(start, len) in ranges {
-            let mut a = (start as u64 / BLOCK * BLOCK) as usize;
-            while (a as u64) < start as u64 + len {
-                let key = st.maps.range(..=a).next_back().filter(|(&ms, m)| a < ms + m.len as usize)
-                    .map(|(&ms, m)| (m.chunk, (m.chunk_off + (a - ms) as u64) / BLOCK * BLOCK));
-                if let Some(key) = key.filter(|k| st.shadow.blocks.contains_key(k)) { keys.push(key); }
-                a += BLOCK as usize;
+        {
+            let st = self.lock_state();
+            if st.shadow.blocks.is_empty() { return 0; }
+            for &(start, len) in ranges {
+                let mut a = (start as u64 / BLOCK * BLOCK) as usize;
+                while (a as u64) < start as u64 + len {
+                    let key = st.maps.range(..=a).next_back().filter(|(&ms, m)| a < ms + m.len as usize)
+                        .map(|(&ms, m)| (m.chunk, (m.chunk_off + (a - ms) as u64) / BLOCK * BLOCK));
+                    if let Some(key) = key.filter(|k| st.shadow.blocks.contains_key(k)) { keys.push(key); }
+                    a += BLOCK as usize;
+                }
             }
         }
         keys.sort_unstable();
         keys.dedup();
-        if keys.is_empty() { return 0; }
-        keys.retain(|k| st.chunks.contains_key(&k.0));
-        let copies: Vec<_> = keys.iter().map(|k| {
-            let e = &st.shadow.blocks[k];
-            (st.chunks[&k.0].buffer, k.1, st.shadow.slabs[e.slab as usize].buffer, u64::from(e.slot) * BLOCK)
-        }).collect();
-        if copies.is_empty() { return 0; }
-        // SAFETY: the chunk buffers and the slab buffers are live while the state lock is held.
-        if unsafe { self.shadow_copy(&mut st, &copies) } { return keys.len() as u64; }
-        for key in keys { self.shadow_drop(&mut st, key); }
-        st.stats.shadow_blocks = st.shadow.blocks.len() as u64;
-        0
+        let mut done = 0;
+        for part in keys.chunks(BATCH) {
+            let mut st = self.lock_state();
+            let part: Vec<(u32, u64)> = part.iter().copied()
+                .filter(|k| st.shadow.blocks.contains_key(k) && st.chunks.contains_key(&k.0)).collect();
+            if part.is_empty() { continue; }
+            let copies: Vec<_> = part.iter().map(|k| {
+                let e = &st.shadow.blocks[k];
+                (st.chunks[&k.0].buffer, k.1, st.shadow.slabs[e.slab as usize].buffer, u64::from(e.slot) * BLOCK)
+            }).collect();
+            // SAFETY: the chunk buffers and the slab buffers are live while the state lock is held.
+            if unsafe { self.shadow_copy(&mut st, &copies) } {
+                done += part.len() as u64;
+                continue;
+            }
+            for key in part { self.shadow_drop(&mut st, key); }
+            st.stats.shadow_blocks = st.shadow.blocks.len() as u64;
+        }
+        done
     }
 
     /// Teardown (the device is idle).
