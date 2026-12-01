@@ -132,7 +132,10 @@ to translate or compile new shaders are exempt and reported separately.
   **PR #116 (merged):** resolving borrows the table (`ViewTable::resolve_ref`, no `View` clones or `Vec`s), one
   cache lookup per slot (`Paged::slot_mut`), and the resource description parsed once: `slot_reads at Execute`
   8.64 -> 7.91 ms a frame and renderer CPU -1.2 ms a frame (A/B/B/A, RX 9070 XT). The "not a view" re-resolves
-  are still open. **Streaming (Seen on: presentwait b1, boat start 300 s):** index slots at Execute 6.4 s and slot
+  are still open. **PR #143 (merged, 1befc31):** a flat table for the primary view heap, null and stride writes
+  fused into one helper job, flat issue counters: `slot_reads at Execute` 12.9 -> 9.4 ms a frame (-27%), renderer
+  CPU 38.1 -> 31.4 ms a frame, fps +10% (A/B/B/A, boat dock, RX 9070 XT, the contributor's runs on ab7b4e6). The
+  "not a view" re-resolves (the fix shape below) are still open. **Streaming (Seen on: presentwait b1, boat start 300 s):** index slots at Execute 6.4 s and slot
   reads in lists 1.7 s of the frames over 50 ms. **Fix shape:** keep every slot's resolution, "not a view" included,
   until the title writes the slot (the heap sync and slot writes already say which slots changed), so an unchanged
   slot costs a lookup, not a resolve; same cache for the slot reads in lists.
@@ -272,6 +275,17 @@ to translate or compile new shaders are exempt and reported separately.
 - **Start:** `greenfield/vkback/src/frec.rs`, `greenfield/wine/vkback-unix/src/lib.rs` (ptrace permission for
   dumps); `docs/learnings/boat30.md`.
 
+### umem's lib.rs holds six separable responsibilities
+- **Goal:** each of umem's responsibilities in its own module (AGENTS.md rule 4: split by responsibility and coupling).
+- **Known (rtinplace, 2026-12-01; its branch moves the chunk code to `chunk.rs`, lib.rs then 1,310 lines):** still in
+  `umem/src/lib.rs`: (1) device setup (`Memory::new`, ~220 lines of extension/feature choice, the `has_*` queries);
+  (2) the stale-unbind detector (`unbind_stale`, `retire_stale`, `check_sample`, `expire_stale`), which belongs with
+  `binds.rs` (`UMEM_LAZY_UNBIND`); (3) block suballocation (`alloc_piece`, `free_piece`, `alloc_extents`, `can_grow`,
+  budget); (4) title windows and mapping records (`window`, `insert_mapping`, `carve`, `set_runs_before`,
+  `check_range`, `host_range`, `check_reach`); (5) the lock-free lookups (`gpu_address_of`, `memory_of`, `kinds_in`,
+  `locate*`, `span_of`, `backing_of`, `committed_from`); (6) the warn sink and `slow_read`.
+- **Start:** one commit per responsibility, moves only, tests green after each.
+
 ### Small items
 - File polling for debug triggers runs on the renderer thread at every present (6-8 `stat` calls): move it to the
   screenshot request thread (`greenfield/vkback/src/live/present.rs`).
@@ -329,6 +343,11 @@ to translate or compile new shaders are exempt and reported separately.
   slots retried after a refusal reach 55k: textures are refused, refilled and refused again. Refused textures stay
   empty (black), which fits the faces and rooms. The same mechanism is a suspect for "Black world after long
   sessions" (whose Known already says to force it with a smaller VRAM budget): an 8 GB card may be its fastest repro.
+  **Missing BCPack tables give the same look (issues #103/#106 comments, Seen on: f0929d9 on 5930321, RX 7900 XTX
+  24 GB):** replaying one checkpoint with identical binaries and shader cache, `VICTORY_BCPACK_TABLES` pointing at
+  a missing file made DirectStorage reject BCPack reads, and an early indoor cutscene's face and wall plus the wall
+  around a window showed square-grained corruption; with the tables loaded both rendered cleanly. So on a retest of
+  the 8 GB symptoms, first check that the tables loaded, then the refusal and mapping counters.
   **Second card (issue #106, Seen on: f104060):** RX 7600 XT (RDNA3, 8 GB), Ryzen 5 9600X, 1080p window, Series X:
   the world at 2-3 fps, 280-350 ms a frame recording and submitting lists (reference: ~33 ms) and 340-380 ms on the
   GPU at ~7,000 draws; the same refill counters (`refill put off: none of its memory is mapped` +50,851 a window,
@@ -494,6 +513,22 @@ to translate or compile new shaders are exempt and reported separately.
 - **Start:** `greenfield/vkback/src/layout.rs`, `desc_counts` (`lib.rs`), `descjob.rs`; vkd3d-proton's
   mutable-descriptor setup (`device.c`, `resource.c`).
 
+### Title page remaps wait for renderer lag (holdfrees settle)
+- **Goal:** title frees and page remaps that held GPU work still depends on take effect only after that work, without
+  making the title wait for the renderer's ordinary lag.
+- **Known (2026-12-01, branch greenfield/holdfrees b340e1f94, not public yet; the maintainer exports it on request):**
+  title frees and remaps take a stream position P and wait until a watermark W (everything below W recorded) passes
+  it. House validation run: "root view over memory that is not committed" 0 (70 with the present hold alone), no new
+  VUIDs. Boat A/B 300 s (main vs branch): renderer blocked on remaps at presents 11.0/10.5 s -> 0, p99 134/127 ->
+  121/113 ms, but the title's own remap threads waited 42 s per run (2,400 waits, longest 0.5 s; title:io in long
+  frames 0.8/1.7 -> 6.4/5.1 s) and a prison load ran late. The title made no VirtualFree-type frees in any run: all
+  of the effect is page remaps over held streaming work.
+- **Decided:** W counts only held queue fronts (work held behind a remap or an unmet wait submitted before P), not
+  plain renderer lag: unrecorded events are already ordered against remaps by maporder.
+- **Acceptance:** maporder's "applied ahead of their queue position" and "reads of pages mapped from the future" at
+  main's level (boat A/B); "root view over memory that is not committed" 0 (house validation run); title:io in long
+  frames near main's; prison and boat picture gates pass at their points.
+
 ### A present runs what every queue holds
 - **Goal:** a present runs only its own queue's held work and what that depends on; other queues keep their waits
   and page-mapping copies across the present, as on the console (a present does not flush other queues or break
@@ -505,8 +540,25 @@ to translate or compile new shaders are exempt and reported separately.
   "renderer blocked on one at a present"). Unmet value waits passed at presents: 0 in every run checked (stats line
   "waits passed unmet at a present"); fence waits passed unmet were not counted. Fork hint: trustno1 5bcfa84c6 ("keep
   another queue's wait across one present").
-- **Start:** `greenfield/vkback/src/live.rs` (`release`, `remap_front`), `maporder.rs`; agent presentwait
-  (`<scratch>/presentwait/`).
+  **Measured (presentwait, boat 300 s):** the renderer was blocked 9.3-10.5 s per run on remaps at presents, 0 ms of
+  it on a queue the present depended on (all presents on 0x75a700, all remaps on the streaming queue 0x1506c9b0);
+  unmet waits run at presents 0 fence / 0 value.
+  **Tried, parked (2026-12-01):** branch `greenfield/presentwait`: da0fddc3c (a present runs only its own queue's
+  held work and what that depends on, `live/held.rs` `present_needs`), d7e770388 (remaps waited for only when the
+  frame depends on the queue), 95be44084 (1 s safety net counted only while the renderer has caught up). Blocked at
+  presents went to 0, but fps barely moved (long frames 712 -> 581, fps +0.2; the long frames are renderer CPU in
+  streaming), and the house validation run (95be44084) logged a new loud kind, **"root view over memory that is not
+  committed"** (70 hits at present 970, right after a remap held the streaming queue for 379 ms under the validation
+  layer; no other run in 4 days has it). *Inferred:* the flush was also a brake on the title: main's present block
+  kept the title within about one present of the held work; without it the title runs ahead and frees memory that
+  held streaming work still names (on the console a remap is a page-table update, so that work is long done).
+  Ways on: (a) faster remaps (TASKS "Remaps during streaming: GPU binds", "Remap release behind the submission
+  thread"), so held spans are short; (b) **the structural route:** title frees and decommits (and object destroys)
+  held back in stream order until the held work submitted before them has run; (c) a bound of one present
+  (heuristic, trustno1-style). The hold change waits on (a) or (b). Learnings for it: branch
+  `greenfield/learnings-presentwait` (present-holds.md, parity row), applied when it merges.
+- **Start:** `greenfield/vkback/src/live.rs` (`release`, `remap_front`), `maporder.rs`; the branch above;
+  `<scratch>/presentwait/` (runs, `tools/longframes-held.py`).
 
 ### Descriptors read at record time
 - **Goal:** answer whether snapshotting descriptor words when a list is recorded differs from the console, whose
@@ -514,6 +566,16 @@ to translate or compile new shaders are exempt and reported separately.
 - **Known:** a title that rewrites a descriptor after recording but before execution would see a difference. Not
   checked whether this happens.
 - **Start:** `crates/victory-gpu/src/descriptor/`, `greenfield/vkback/src/descjob.rs`.
+
+### Group barriers are decoded by hand-counted offsets and lose their Flags
+- **Goal:** `frame::d3d::GroupBarrier::parse` decodes each barrier from the recorded layout by named fields (rule 7),
+  every word kept, so the renderer sees what the title asked for.
+- **Known (Seen on: 816f48b23, rtinplace 2026-12-01, code read):** the parser reads by hand-counted offsets and drops
+  the barrier's Flags word. Render targets in place need it: an enhanced texture barrier's flags (e.g. discard) decide
+  whether the first use after another target is an UNDEFINED transition (vkd3d-proton command.c). Today
+  `barrier_groups` only sets `need_barrier`.
+- **Start:** `greenfield/frame/src/d3d.rs` (`GroupBarrier::parse`), the recorder's layout for the call; then
+  `vkback/src/lib.rs` `barrier_groups`.
 
 ### Destroy order
 - **Goal:** no list reads a slot naming a resource vkback already destroyed.
@@ -1016,26 +1078,6 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
 - **Start:** `greenfield/vkback/src/desccheck.rs`, `greenfield/vkback/src/cbpool.rs`;
   `docs/learnings/cmdpool-fault.md`, `docs/learnings/device-loss.md`.
 
-### The bind log write under its lock stalls every thread for seconds
-- **Goal:** writing the bind log (`UMEM_BINDLOG`) never blocks a thread that logs a bind; a slow disk costs log
-  lines (dropped and counted), never frames.
-- **Known (Seen on: the presentwait measurement build, greenfield/main + counters, RX 9070 XT, boat start 300 s;
-  run <scratch>/presentwait/runs/m-boat, lat.txt):** once, at present ~846, one Execute took 11,380 ms, 11,374 ms of
-  it in "slot_reads at Execute (index slots)". It overlapped remap 715154 on the streaming queue: taken 56 us after
-  its release, done 11.4 s later, at the same moment the renderer went on ("page-mapping copy 715154 ... not done after
-  5 s", given up 1, longest remap 11,395 ms). So the two most likely blocked each other (umem's locks or a bind flush);
-  not seen in the earlier 300 s boat runs (long-main, long-c).
-  **Second occurrence (presentwait b1, d7e770388, boat 300 s, world 142 s):** one Execute took 2,291 ms (renderer CPU
-  29.7 ms of it: blocked, not busy), the descriptor helper ("aside") 2,299 ms at the same time, no remap in flight.
-  **Cause, from the stats line of both runs:** "lock waits of the renderer: umem/src/bindlog.rs:46" 11,340.7 ms
-  (m-boat) and 2,290.2 ms (b1), with "bind flush: bind log write 2299.3 ms" and a system IO stall (PSI IO 1,133 ms in
-  b1's window; m-boat's window had heavy swapping, IO 2,136 s system-wide). `bindlog::line` writes the 64 KiB buffer
-  to `binds.txt` under the log's lock, so a slow disk write blocks every thread that logs a bind: the renderer, the
-  descriptor helper and the remapper's bind flush. Rule 31 (no run IO on a hot thread); the class is queue row 0t
-  (async-writes). Not remaps waiting on slot reads: the remap in m-boat waited on the same lock.
-- **Start:** `greenfield/umem/src/bindlog.rs` `line`/flush: hand the buffer to a writer thread, drop and count on
-  overflow (rule 31); `UMEM_BINDLOG` is set in every verify run (`<scratch>/verify/inner.sh`).
-
 ### Reads of pages while their remap is under way
 - **Goal:** no work of a remap's own queue reads title memory whose mapping that remap is changing; reads by other
   queues' work stay allowed (the console does not order them against it either).
@@ -1056,11 +1098,51 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
   face flicker in the cutscene. Not a regression: a build bisect (2026-12-01) found the flicker already in the first
   build that draws this shadow at all, #19 (2673964, "a targetless draw renders over the device's largest
   framebuffer"); builds before #19 draw no shadow there. So the shadow pass has rendered this shadow wrong since it
-  first became visible. Suspects follow from #19: what the targetless draw writes and over which area (the
+  first became visible. **Also in free roam (issue #135, Seen on: 5b32ce3 and 69ea30b, contributor builds on 31c20c7 /
+  7c7bba5 with local changes outside the shadow pass, RX 9070 XT):** a large static shadow on a floor at night
+  drops out or darkens in 5-7 of 40 consecutive frames, always at the same spot, also while standing still: the
+  same symptom without camera or character motion. Suspects follow from #19: what the targetless draw writes and over which area (the
   device's largest framebuffer vs the console's own extent for that pass), and what reads its result.
-- **Start:** one RenderDoc capture of a frame with the wrong shadow (`docs/tools.md` "RenderDoc frame capture"):
-  the targetless draws of the shadow pass, their viewport/scissor and render area, and the consecutive frames'
-  results compared.
+- **Measured (flickercap 2026-12-01, VKB_TLCAP on greenfield/flickercap, base 0abee3ec1; the tool is not merged yet):** the
+  target-less draws are an 80x45 tile binning pass (conservative rasterisation, atomic Or/Min/Max and a constant
+  store) and a 640x360 atomic-Or pass. Every read of their images comes after title barriers naming them (no missing
+  barrier); their writes are order-independent; ForcedSampleCount 0, conservative raster made, the area does not
+  clip. Tile masks between frames change little in a still shot (a one-frame flip next to a face). Nothing wrong
+  is shown in the pass itself, and the 640x360 pass's image is not identified yet.
+- **The symptom's shape (maintainer, 2026-12-01):** not a per-frame alternation: about one frame in 30 shows the face
+  without its shadows, the frames around it are right (issue #135: 5-7 of 40 frames, same shape).
+- **Caught (look-back capture, branch greenfield/flickercap 7048e104c, maintainer F9 run 2026-12-01, boat cutscene, mark 2):**
+  in the last frames before the press (title presents 1658-1661) whole regions of the scene change brightness for
+  one frame at a time (25, 17, 26 of 480 screen blocks, by about 11-12 levels), the lit frames looking like the scene
+  without its shadows. The target-less passes' images barely change at those presents (2-10 texels of the 80x45 tile
+  flags, the same as in quiet frames), so those passes are not what drops: the cause is downstream (the shadow maps,
+  the shading that reads them, or the temporal resolve). Next: add the shadow map(s) the scene's shading reads to the
+  look-back stage ring and see whether they are empty or unfinished in the lit frames.
+- **Maintainer F9 marks 1-3 (boat cutscene, 2026-12-01, same tool): inconclusive.** Each mark records 3 frames, so with a
+  dropout in ~1 of 30 frames the bad frame was most likely not among them. In those frames nothing in the
+  target-less passes or their direct readers differs over the face (changed texels face vs elsewhere: tile flags
+  0.0% vs 0.4%; the D16S8 depth a reader writes 7.5% vs 6.0%, A-B-A 1.1% vs 0.9%: camera jitter). The 640x360 pass's
+  image stays zero.
+- **Start:** a recording that spans the dropout: per frame over ~64 frames, a cheap summary (hash, or mean per
+  region over the face) of the target-less passes' images, the shadow maps and the shown image, without full copies;
+  find the frame where the shown image loses the shadow and see which stage's output already differs in that frame.
+  Then full copies (the tlcap tool) or a pixel history (pixprobe) armed at that stage. Candidates: the tile pass
+  missing work in one frame, the shadow map not drawn or not finished before it is read in that frame (a missing
+  wait between queues), or the temporal resolve.
+
+### Image stores are float-typed whatever the view's format
+- **Goal:** a console image store reaches the image as the console writes it, in a shader image type that matches the
+  view's numeric type (Vulkan: the view format's numeric type must match the image's sampled type).
+- **Known (Seen on: 0abee3ec1, flickercap 2026-12-01):** victory-shader `emit/lower.rs` (image store lowering, "stores are
+  taken to write all four channels of a float format") emits `textureStore.f32` for every image store except the
+  one-channel counter case, so dxil-spirv makes a float storage image. Pixel shader 5ad3a82b1c3cc63a30f2451375447485
+  (boat cutscene tile binning) stores the constant 1 (bits 0x1, float 2^-149) that way to an R8_UINT view. RADV
+  writes the bits (the tile flags read 1), but the type mismatch is undefined. Needs: the store's type from the view
+  (or a typeless/raw store).
+- **Validation does not see it (Seen on: ab7b4e6, issue #138):** a 125 s boat cutscene run with the Khronos layers
+  (errors only) reported only the four known VUIDs (03428, 01688, 01687, 06409) and nothing on the store's type. So
+  the layers cannot gate the fix: the check comes from the translator side (compare each store's SPIR-V type with the
+  bound view's numeric type, counted, loud on a mismatch per rule 32).
 
 ### In-place linear textures: contents check
 - **Goal:** proof per texture that a linear texture bound in place shows the title's bytes, not only that the
@@ -1085,11 +1167,29 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
   images (2,672 MB) fit the title's data planes by size; 518 (1,369 MB) need more on RADV (console metadata planes
   not modelled); alignment and contiguity within one umem chunk not measured. Learning: memory-placement.md
   "Title memory under GPU-written images is backed twice".
-- **Needs:** aliasing as Vulkan allows it: the first use after another target used the memory is a transition from
-  UNDEFINED or a clear, with DCC/HTILE initialised; the 58 MB in GTT would render from GTT.
-- **Start:** the census (`vkback/src/rtsize.rs`), add RADV's alignment per image (a `VkMemoryRequirements` query:
-  rule 35's validation run then applies); `imgmake.rs` (`make_linear_in_place` binds linear textures in place
-  already, the model), `arena.rs`.
+- **Progress (rtinplace, 2026-12-01, branch greenfield/rtinplace, not merged):** umem chunks are plain memory now and
+  the title's CPU views mmap RADV's DRM fd (3273b3716; exported memory makes RADV require a dedicated allocation and
+  drop DCC/HTILE for every optimal image). In-place census (Seen on: 3273b3716, house and boat, `UMEM_MEMREPORT=1`):
+  fit colour 606 (1,647 MB), depth 1; not: size colour 167 (700 MB) + depth 351 (668 MB: HTILE past the title's data
+  plane), one-chunk run colour 63 (1,025 MB), alignment 0, no memory 0. Hand-off with the stage-2 design:
+  <scratch>/rtinplace/handoff.md.
+- **Needs:** aliasing as vkd3d-proton does it: an enhanced texture barrier with LayoutBefore UNDEFINED becomes an
+  UNDEFINED transition (metadata initialised); legacy aliasing barriers defer it to the activating full clear / copy /
+  discard (command.c); the 58 MB in GTT would render from GTT. Depth needs the console's metadata planes checked;
+  targets over two chunks need umem to back the range in one run.
+- **Start:** `vkback/src/imgmake.rs` `make_image` (bind via `umem::Memory::memory_of` as `make_linear_in_place`; the
+  census `rtsize.rs` `in_place_fit` has the checks), `lib.rs` `barrier_groups` (today only `need_barrier`), texback
+  kinds stay out of place.
+- **Next (2026-12-01, the branch's code is not public yet; the maintainer exports it on request):** (1) fix the
+  fallback: with `UMEM_CHUNK_EXPORT=1` (exported chunks, main's mode) the branch binds only 424 linear textures in
+  place in the house against ~9,200 on main ("no umem memory" 14,944): a regression of the fallback path; (2) stage 2:
+  bind GPU-written images in place in `make_image` behind a switch, only with unexported chunks, texback's textures
+  stay out of place; aliasing as vkd3d-proton does it (an enhanced texture barrier with LayoutBefore UNDEFINED becomes
+  an UNDEFINED transition; a legacy aliasing barrier defers it to the activating full clear, copy or discard), which
+  needs the barrier Flags word ("Group barriers are decoded by hand-counted offsets and lose their Flags"); a loud
+  check for a first use without a transition; then chunk lifetime against a live in-place image. Fits now: 606 colour
+  targets (1,647 MB). Later: depth (HTILE past the title's data plane, 668 MB) and targets over two chunks (1,025 MB).
+  Gates: picture gates, house validation run, boat A/B (VRAM peak and fps).
 
 ### Targets of one description over the same memory are separate images
 - **Goal:** two GPU-written textures with the same description over the same physical title memory show the same
@@ -1112,22 +1212,34 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
   rest of the cutscene (not a one-frame drop), so something that is missing stays missing: a draw never made or
   always skipped, geometry or a resource that never arrives. The maintainer has seen it before now and then, so it
   is intermittent between runs. Draws dropped while their pipeline is made: 0 in that run. Not yet rechecked on
-  main (rule 37).
+  main (rule 37). **Also seen by a contributor (issues #122/#123, Seen on: f0929d9, a local build on 5930321, RX 7900
+  XTX, Series X, BCPack tables loaded):** after ~30 min of outdoor play a character's upper-body outfit was invisible
+  (background through it; head, trousers, bag and strap rendered) at two F9 marks 4.4 s apart, from different angles.
+  Around the marks: `show_new_later` rising, no new retry nulls, no new no-address/no-content creations, "partly
+  unmapped" textures rising. Not tied to a draw or image yet.
 - **Start:** the F9 mark's stats window in b2's vk.log (draws skipped and why, null slots that stay null, texture
   or buffer refusals, streaming counters around world ~160 s); which draws make that character's clothing (a mark
   with a draw list, or the flickercap tool's draw logging) and whether they are issued at all.
 
-### Linear textures not bound in place: count the reasons
-- **Goal:** know why each console-linear texture that is not bound in place is copied instead, and bind every one
-  whose reason is ours rather than the device's.
-- **Known (Seen on: main after #121's fix, RX 9070 XT, house validation run):** "tiling: linear" 20,995, in place
-  12,556; the other ~8,400 take a copy. `imgmake.rs` `make_linear_in_place` returns early, without counting why, for:
-  not 2D; render target, depth or MSAA; more than one mip or layer; depth or BC formats; source not title memory;
-  title bytes shorter than pitch x height; no umem memory at the address; format features or the external-image
-  query refusing. Some are Vulkan's limits on linear images (BC, often mips and layers on a given driver), some are
-  ours. Every copy costs arena memory and a texture refresh when the title rewrites it.
-- **Start:** one counter per early return in `make_linear_in_place`, shown with "tiling: linear" (`fill.rs`
-  `count_tiling`); one house and one boat run; then a task per reason worth lifting.
+### Linear textures with mipmaps are not bound in place
+- **Goal:** a console-linear texture with mipmaps is bound in place over its title memory like a single-level one,
+  where Vulkan and the console layout allow it.
+- **Known (Seen on: PR #129's counters, RX 9070 XT, boat start 125 s; stats line "not in place:"):** of the attempts
+  that took a copy, mips 44,489, not 2D 5,887, depth or BC format 2,134, render target 782, array 607, info
+  tiling/mips/layers 517, source not title memory 20, no umem memory 12; the device side (format features, external
+  query, layout or memory fit) 0. House: the same order (mips 34,522). So the largest reason is ours:
+  `make_linear_in_place` takes single-level textures only. **PR #137's probe (house and boat, 6 distinct mip
+  chains):** a Vulkan linear image with a mip chain does not lay its levels out as the console does (0 of 6 match);
+  e.g. 128x72 R32_SFLOAT with 7 levels: levels 0 and 1 agree, level 2 has pitch 128 on RADV against the console's
+  256 (the console pads every row to 256 bytes). So one linear image cannot take the console's chain as is.
+- **Constraint:** a Vulkan image view samples levels of one image only, so a view over several levels (an SRV with
+  MipLevels > 1, which trilinear sampling and LOD selection need) cannot span a level-0 image and a copied image, nor
+  one image per level. Both split shapes (PR #137 comment: level 0 in place at its console offset, levels 1..N copied)
+  serve only views of a single level.
+- **Start:** count the views of mipmapped linear textures by how many levels they name (1 vs more) in house and
+  boat; if most name all levels, in place needs one image whose level layout matches the console's (row pitch 256
+  per level: not expressible in one Vulkan linear image on RADV), so the copy stays. `imgmake.rs`
+  `make_linear_in_place`, `frame::texture` `tiling`.
 
 ### Series S: cutscenes render black, and one GPU hang
 - **Goal:** the Series S version renders the café cutscene and the prison cell, and does not hang the GPU there.
@@ -1160,6 +1272,50 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
   one shared heap size (victory-shader constant asserted equal to vkback's `HEAP_SLOTS`) with one real null slot per
   binding.
 - **Start:** `crates/victory-shader/src/emit/shader.rs` (`view_heap_limit`, `raw_views`), `greenfield/vkback/src/layout.rs`.
+
+### Wine's first thread stacks lie inside the title window
+- **Goal:** no Wine or host allocation lies in the title window, and a title address that is neither umem's nor
+  a view's is a counted, loud error wherever it is read, never a read of host memory.
+- **Known (Seen on: 5930321, RX 7900 XTX, GE-Proton 11-14, issue #140):** Wine puts its first two thread stacks
+  (1 MiB each: the main thread's from `__wine_main`, and one `NtCreateThreadEx` makes at process start) at
+  `[0x1_0000_0000, 0x1_0020_0000)`, where victory-hle `xmem::address_range` starts the title window (`1 << 32`). The
+  title's first umem mapping lands 2 MiB higher. The title still names addresses there: vkback logs "buffer view
+  over memory umem does not back (CPU memory, null): SRV 0x100000000 len 320", and a texture filled from title
+  memory starts at 0x1_0000_0000, so it reads a Wine stack as title data. vkback's live guards made those stacks
+  read-only and the process died (issue #139; fixed by PR #141, 77a61b9: the guards take title memory only and
+  count the rest in `LIVE_NOT_TITLE`).
+- **Open:** what the console has at the bottom of the title window and whether the title expects its first
+  allocation there (the addresses it names suggest it computes them from that base); where the loader can reserve
+  the whole window before Wine makes its first threads.
+- **Start:** `crates/victory-hle/src/modules/xmem.rs` (`address_range`), the loader's start-up before the first
+  thread; `docs/learnings/wine-unixlib.md`, "Live guards on Wine thread stacks".
+
+### The title stops at start: its window class registration fails
+- **Goal:** the title's window comes up every start; when a host window call fails, our HLE says which call and
+  why (GetLastError), loudly, instead of the title's own assert.
+- **Known (Seen on: 816f48b23, house validation run vvl-rti-main, 2026-12-01; earlier on 11-27 to 11-29 builds):**
+  the title stops on its own `int3` at rva 0x19f4f58 (the check after 0x2478440) about 12 s into the start, right
+  after the window is made full screen and before the renderer thread exists; EXIT 3, no world. live-bridge.md
+  traced it to `RegisterClassExW` failing, with the window at 1024x576. Seen 4 times: twice right after a run that
+  reset the GPU, once after a device loss (perf-spikes.md, n3a), and today with no GPU reset before it: it started
+  8 s after the previous game (a manual play run) exited and handed over the GPU lock. Each rerun passed. Common
+  factor: a start shortly after another game process ended (its Wine/wineserver teardown?). The learnings called it "not a code bug, wait before rerunning", which leaves it without a cause.
+- **Start:** since e53bbaeda the title's `RegisterClassExA/W` and `CreateWindowExA/W` log a failure with
+  GetLastError and the class ("a window call of the title failed", `crates/victory-hle/src/modules/lifecycle.rs`):
+  at the next sighting read that line, then find what still holds the class (a previous Wine process or
+  wineserver state after a reset, a second instance in the same prefix).
+
+### Held work can name an object whose id the title already reused
+- **Goal:** GPU work the renderer holds back (behind a remap or a wait) runs with the objects it was recorded
+  against, as on the console, even when the title destroys an object and makes a new one with the same id meanwhile.
+- **Known (Seen on: main 816f48b23 by code read; counted on branch greenfield/holdfrees b340e1f94, house validation
+  run, 2026-12-01):** vkback keys resources, views and pipelines by the title's object id and destroys at the GONE
+  event. Held work recorded before a GONE that runs after it, once the id is made again, gets the new object (or
+  makes the old one again). The holdfrees branch holds such releases back and counts the case: "an object id is
+  made again while held work before its release may name the old object" fired 19 times (1,085 releases held, the
+  longest 1.9 s). On main the same case passes silently.
+- **Start:** `vkback/src/live.rs` (object table, `obj`, GONE handling); key held work's object references by
+  (id, generation) or resolve them at record time; the holdfrees branch's `live/frees.rs` has the counter.
 
 ### Renderer failure handling
 - **Goal:** a stopped renderer ends the process with the reason in the log and the exit code, instead of leaving the

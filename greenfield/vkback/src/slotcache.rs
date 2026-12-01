@@ -12,18 +12,31 @@ const STEP: u64 = 16;
 const PER_PAGE: usize = (PAGE / STEP) as usize;
 const RECENT: usize = 16;
 
-/// A value per slot address, paged (see the module). `T::default()` is "nothing".
+/// A value per slot address, paged (see the module), with a direct flat array for the active
+/// primary view heap (`set_primary`) so normal 32-byte-strided lookups avoid the hash map.
+/// `T::default()` is "nothing".
 pub struct Paged<T: Copy + Default + PartialEq> {
     pages: FxMap<u64, Box<[T; PER_PAGE]>>,
     /// Slots not on the 16-byte grid (none expected).
     odd: FxMap<u64, T>,
     /// 16-entry direct-mapped cache of recent pages (`pages` entries are never moved or freed).
     recent: [(u64, *mut [T; PER_PAGE]); RECENT],
+    /// Direct table for 32-byte-aligned slots inside `[primary_start, primary_end)`.
+    primary_start: u64,
+    primary_end: u64,
+    primary: Vec<T>,
 }
 
 impl<T: Copy + Default + PartialEq> Default for Paged<T> {
     fn default() -> Self {
-        Paged { pages: Default::default(), odd: Default::default(), recent: [(u64::MAX, std::ptr::null_mut()); RECENT] }
+        Paged {
+            pages: Default::default(),
+            odd: Default::default(),
+            recent: [(u64::MAX, std::ptr::null_mut()); RECENT],
+            primary_start: 0,
+            primary_end: 0,
+            primary: Vec::new(),
+        }
     }
 }
 
@@ -35,25 +48,102 @@ pub type SlotCache = Paged<[u32; 3]>;
 
 impl<T: Copy + Default + PartialEq> Paged<T> {
     #[inline]
-    fn page(&mut self, page: u64, make: bool) -> Option<&mut [T; PER_PAGE]> {
+    fn page_from<'a>(
+        pages: &'a mut FxMap<u64, Box<[T; PER_PAGE]>>,
+        recent: &mut [(u64, *mut [T; PER_PAGE]); RECENT],
+        page: u64,
+        make: bool,
+    ) -> Option<&'a mut [T; PER_PAGE]> {
         let slot = (page as usize) & (RECENT - 1);
-        let (p, ptr) = self.recent[slot];
+        let (p, ptr) = recent[slot];
         if p == page {
             // SAFETY: `u64::MAX` sentinel entries never match `addr / PAGE` (`<= u64::MAX >> 12`),
             // and boxes in `pages` are never removed or moved while `Paged` lives.
             return Some(unsafe { &mut *ptr });
         }
-        let b = if make { self.pages.entry(page).or_insert_with(|| Box::new([T::default(); PER_PAGE])) } else { self.pages.get_mut(&page)? };
+        let b = if make { pages.entry(page).or_insert_with(|| Box::new([T::default(); PER_PAGE])) } else { pages.get_mut(&page)? };
         let ptr: *mut [T; PER_PAGE] = &mut **b;
-        self.recent[slot] = (page, ptr);
+        recent[slot] = (page, ptr);
         // SAFETY: as above.
         Some(unsafe { &mut *ptr })
+    }
+
+    #[inline]
+    fn page(&mut self, page: u64, make: bool) -> Option<&mut [T; PER_PAGE]> {
+        Self::page_from(&mut self.pages, &mut self.recent, page, make)
+    }
+
+    #[inline]
+    fn primary_index(&self, addr: u64) -> Option<usize> {
+        if addr >= self.primary_start && addr < self.primary_end && addr.is_multiple_of(32) {
+            Some(((addr - self.primary_start) >> 5) as usize)
+        } else {
+            None
+        }
+    }
+
+    /// The `[start, end)` address span backed by the flat primary table.
+    #[inline]
+    pub fn primary_range(&self) -> (u64, u64) {
+        (self.primary_start, self.primary_end)
+    }
+
+    /// Direct mutable slot access for index `((addr - start) >> 5) as u32` inside `primary_range()`.
+    #[inline]
+    pub fn primary_slot_mut(&mut self, index: u32) -> Option<&mut T> {
+        self.primary.get_mut(index as usize)
+    }
+
+    /// Sets the address range `[start, end)` covered by the direct 32-byte-strided table, migrating
+    /// existing entries cleanly between `primary` and `pages`.
+    pub fn set_primary(&mut self, start: u64, end: u64) {
+        if (start, end) == (self.primary_start, self.primary_end) {
+            return;
+        }
+        let old_start = self.primary_start;
+        for (idx, v) in self.primary.drain(..).enumerate() {
+            if v != T::default() {
+                let addr = old_start + (idx as u64) * 32;
+                let i = ((addr % PAGE) / STEP) as usize;
+                if let Some(p) = Self::page_from(&mut self.pages, &mut self.recent, addr / PAGE, true) {
+                    p[i] = v;
+                }
+            }
+        }
+        self.primary_start = 0;
+        self.primary_end = 0;
+        if start >= end || !start.is_multiple_of(32) || !(end - start).is_multiple_of(32) {
+            return;
+        }
+        let count = ((end - start) >> 5) as usize;
+        let mut primary = vec![T::default(); count];
+        for (&page, box_arr) in &mut self.pages {
+            let p_start = page * PAGE;
+            let p_end = p_start + PAGE;
+            if p_end <= start || p_start >= end {
+                continue;
+            }
+            for (i, entry) in box_arr.iter_mut().enumerate() {
+                if *entry != T::default() {
+                    let addr = p_start + (i as u64) * STEP;
+                    if addr >= start && addr < end && addr.is_multiple_of(32) {
+                        primary[((addr - start) >> 5) as usize] = std::mem::take(entry);
+                    }
+                }
+            }
+        }
+        self.primary = primary;
+        self.primary_start = start;
+        self.primary_end = end;
     }
 
     /// Mutable reference to an already-allocated entry for `addr` (`None` when the page or odd
     /// entry does not exist yet). Lets a caller check a hit and update on a miss in one lookup.
     #[inline]
     pub fn slot_mut(&mut self, addr: u64) -> Option<&mut T> {
+        if let Some(i) = self.primary_index(addr) {
+            return Some(&mut self.primary[i]);
+        }
         if !addr.is_multiple_of(STEP) {
             return self.odd.get_mut(&addr);
         }
@@ -65,6 +155,9 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
     /// the default: an empty slot is no view, nulled at its first read, so a hit is right.)
     #[inline]
     pub fn holds(&mut self, addr: u64, words: T) -> bool {
+        if let Some(i) = self.primary_index(addr) {
+            return self.primary[i] == words;
+        }
         if !addr.is_multiple_of(STEP) {
             return self.odd.get(&addr) == Some(&words);
         }
@@ -74,6 +167,10 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
 
     #[inline]
     pub fn insert(&mut self, addr: u64, words: T) {
+        if let Some(i) = self.primary_index(addr) {
+            self.primary[i] = words;
+            return;
+        }
         if !addr.is_multiple_of(STEP) {
             self.odd.insert(addr, words);
             return;
@@ -86,6 +183,10 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
 
     #[inline]
     pub fn remove(&mut self, addr: u64) {
+        if let Some(i) = self.primary_index(addr) {
+            self.primary[i] = T::default();
+            return;
+        }
         if !addr.is_multiple_of(STEP) {
             self.odd.remove(&addr);
             return;
@@ -99,6 +200,9 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
     /// The value at `addr` (`T::default()` when none).
     #[inline]
     pub fn get(&mut self, addr: u64) -> T {
+        if let Some(i) = self.primary_index(addr) {
+            return self.primary[i];
+        }
         if !addr.is_multiple_of(STEP) {
             return self.odd.get(&addr).copied().unwrap_or_default();
         }
@@ -216,5 +320,34 @@ mod bits_tests {
         c.insert(4096 + 8, [7, 8, 9]);
         *c.slot_mut(4096 + 8).expect("odd entry exists") = [10, 11, 12];
         assert!(c.holds(4096 + 8, [10, 11, 12]));
+    }
+
+    #[test]
+    fn primary_table_migrates_and_serves_direct_lookups() {
+        let mut c: Paged<[u32; 3]> = Paged::default();
+        // Entries inserted before set_primary migrate into the flat table, while 16-byte odd offsets stay in pages.
+        c.insert(0x2000, [1, 2, 3]);
+        c.insert(0x2010, [4, 5, 6]);
+        c.insert(0x1000, [7, 8, 9]); // outside primary range
+
+        c.set_primary(0x2000, 0x2000 + 32 * 4);
+        assert_eq!(c.primary_range(), (0x2000, 0x2080));
+        assert!(c.holds(0x2000, [1, 2, 3]));
+        assert!(c.holds(0x2010, [4, 5, 6]));
+        assert!(c.holds(0x1000, [7, 8, 9]));
+
+        *c.primary_slot_mut(1).unwrap() = [11, 12, 13];
+        assert_eq!(c.get(0x2020), [11, 12, 13]);
+        c.remove(0x2000);
+        assert!(!c.holds(0x2000, [1, 2, 3]));
+        assert!(c.holds(0x2000, [0, 0, 0]));
+
+        // Switching primary range flushes old entries back to pages.
+        c.set_primary(0x4000, 0x4080);
+        assert_eq!(c.get(0x2020), [11, 12, 13]);
+        assert_eq!(c.get(0x2000), [0, 0, 0]);
+        c.insert(0x4040, [21, 22, 23]);
+        c.set_primary(0, 0);
+        assert_eq!(c.get(0x4040), [21, 22, 23]);
     }
 }

@@ -467,8 +467,8 @@ with a given translate-dir from an old run's shader list).
   (heap-sync.md).
 - **After a GPU reset the next run can die at start**: the title's window comes up as 1024x576 and
   `RegisterClassExW` fails (title int3 at rva 0x19f4f58, the check after 0x2478440). Twice, each
-  right after a run that reset the GPU; fine about 3 minutes later. Not a code bug; wait before
-  rerunning.
+  right after a run that reset the GPU; fine about 3 minutes later. Cause not found; owned by the TASKS item
+  "The title stops at start: its window class registration fails".
 - **Stale translator trap:** vkback-unix uses `~/.local/share/victory/vkback/translate-dir` when it
   exists, else a hard-coded gf-vulkan path, and its cache is keyed by the loop limit only. A new
   translator needs `VKB_TRANSLATE_DIR` and a fresh `VKB_LIVE_DIR`, or it silently runs the old one.

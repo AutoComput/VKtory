@@ -11,7 +11,7 @@
 //! spread over the whole window, not only its start. Counts of examples are counts among those
 //! sampled, not of all hits.
 
-use crate::fx::FxMap;
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 /// Distinct examples kept per kind and window.
@@ -96,18 +96,77 @@ impl Issue {
     }
 }
 
-/// Every kind's issue, by kind.
-pub type Issues = FxMap<String, Issue>;
+/// Every kind's issue, by kind, kept in a move-to-front list so hot categories stay at the
+/// front without string hashing on every slot write.
+#[derive(Default, Debug)]
+pub struct Issues(Vec<(Cow<'static, str>, Issue)>);
+
+impl Issues {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Issue)> {
+        self.0.iter().map(|(k, v)| (k.as_ref(), v))
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&str, &mut Issue)> {
+        self.0.iter_mut().map(|kv| (&*kv.0, &mut kv.1))
+    }
+
+    #[inline]
+    fn find_idx(&self, cat: &str) -> Option<usize> {
+        self.0
+            .iter()
+            .position(|(k, _)| (k.as_ptr() == cat.as_ptr() && k.len() == cat.len()) || k.as_ref() == cat)
+    }
+
+    #[inline]
+    fn bump(&mut self, i: usize) -> &mut Issue {
+        if i > 0 {
+            self.0.swap(i, i - 1);
+            &mut self.0[i - 1].1
+        } else {
+            &mut self.0[0].1
+        }
+    }
+
+    pub fn get_mut(&mut self, cat: &str) -> Option<&mut Issue> {
+        let i = self.find_idx(cat)?;
+        Some(self.bump(i))
+    }
+
+    #[inline]
+    pub fn hit(&mut self, cat: &str, ex: impl FnOnce() -> String) {
+        if let Some(i) = self.find_idx(cat) {
+            self.bump(i).hit(ex);
+            return;
+        }
+        let mut issue = Issue::default();
+        issue.hit(ex);
+        self.0.push((Cow::Owned(cat.to_owned()), issue));
+    }
+
+    pub fn add(&mut self, cat: &'static str, count: u64, example: String) {
+        if let Some(i) = self.find_idx(cat) {
+            self.bump(i).add(count, example);
+            return;
+        }
+        let mut issue = Issue::default();
+        issue.add(count, example);
+        self.0.push((Cow::Borrowed(cat), issue));
+    }
+}
 
 impl crate::VulkanBackend {
     /// One hit of kind `cat`, with its example (`Issue::hit`).
+    #[inline]
     pub(crate) fn note(&mut self, cat: &str, ex: impl FnOnce() -> String) {
-        // Looked up first: the key is allocated only for a new kind (hot kinds come ~20k times a present).
-        if let Some(e) = self.issues.get_mut(cat) {
-            e.hit(ex);
-            return;
-        }
-        self.issues.entry(cat.to_owned()).or_default().hit(ex);
+        self.issues.hit(cat, ex);
     }
 }
 
@@ -184,12 +243,30 @@ mod tests {
     #[test]
     fn a_window_starts_with_its_own_examples() {
         let mut m = Issues::default();
-        m.entry("k".into()).or_default().hit(|| "old".into());
+        m.hit("k", || "old".into());
         let l = window_lines(&mut m);
         assert!(l[0].contains("+1 this window") && l[0].contains("old (x1)"));
         assert_eq!(window_lines(&mut m), vec!["  issues quiet this window: k (1)".to_string()]);
         m.get_mut("k").unwrap().hit(|| "new".into());
         let l = window_lines(&mut m);
         assert!(l[0].contains("new (x1)") && !l[0].contains("old"));
+    }
+
+    #[test]
+    fn move_to_front_promotes_hot_kinds_and_window_lines_sorts() {
+        let mut m = Issues::default();
+        m.hit("zeta", || "z1".into());
+        m.hit("alpha", || "a1".into());
+        m.hit("hot", || "h1".into());
+        // Repeating "hot" promotes it to the front.
+        m.hit("hot", || "h2".into());
+        m.hit("hot", || "h3".into());
+        assert_eq!(m.0[0].0.as_ref(), "hot");
+        assert_eq!(m.len(), 3);
+        let l = window_lines(&mut m);
+        assert_eq!(l.len(), 3);
+        assert!(l[0].contains(" alpha:"));
+        assert!(l[1].contains(" hot:"));
+        assert!(l[2].contains(" zeta:"));
     }
 }

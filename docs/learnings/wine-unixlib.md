@@ -1,6 +1,6 @@
 # Linux code inside Wine/Proton
 
-## Current state (2026-11-27)
+## Current state (2026-12-01)
 
 - Settled: all Linux work (mmap, ioctl, Vulkan) runs in a Wine unix library loaded by name
   (class 1002), with no Wine headers; umem and vkback share one Vulkan device there.
@@ -9,6 +9,9 @@
 - Settled (2026-11-27): no thread may be inside a unix call when the process ends, or Rust aborts
   with "panic in a function that cannot unwind" (section below); every call goes through
   `victory_gpu::unixgate`.
+- Settled (2026-12-01): Wine's first thread stacks lie at the start of the title window
+  (0x1_0000_0000), and vkback's live guards made them read-only; the guards now take title
+  memory only (section at the end).
 - Open: wineserver at 100 % CPU while the world streams in (one observation, *inconclusive*).
 - Related: Wine's windows and X errors for the presenter in present.md; sharing memory with
   winevulkan/vkd3d (KMT import) in vkd3d-fork.md.
@@ -63,3 +66,32 @@
   deadline. Any new PE client of a unix library must call through `unixgate::dispatch`.
 - Tool: `<scratch>/correct/tools/close-window.py <substring>` sends WM_DELETE_WINDOW (python-xlib;
   xdotool/wmctrl are not installed), so a run can end through the title's own close path.
+
+## Live guards on Wine thread stacks (2026-12-01, *solid*: captured, fixed in `live_protect`)
+
+Measured on an RX 7900 XTX (RADV), Ryzen 7 7800X3D, GE-Proton 11-14, Series X mode, not on the
+machine named in README.md.
+
+- Symptom: SIGSEGV of the whole process a few minutes into the world, no PE context in the log.
+  First fault in `ntdll.so!__wine_syscall_dispatcher+9` (`pop 0x70(%rcx)`, the syscall frame) at
+  0x1_001f_e3f0, a thread whose TLS is at 0x1_001f_f6c0; Wine's `segv_handler` then dies with
+  SI_KERNEL. The core shows `[0x1_0000_0000, 0x1_0020_0000)` read-only.
+- That range is two Wine thread stacks of 1 MiB: the main thread's (`__wine_main` ->
+  `virtual_alloc_thread_stack`) and one `NtCreateThreadEx` makes at process start. It is also where
+  xmem's `address_range` starts the title window (`1 << 32`); the title's first umem mapping came
+  2 MiB above. The title names addresses in it anyway: a buffer view (vkback: "buffer view over
+  memory umem does not back") and a texture at 0x1_0000_0000.
+- vkback asks to guard every texture filled from title memory (`watch_texture` -> `OP_LIVE_GUARDS`
+  -> `live_guard`), whether umem backs it or not. `live_protect` tried the run in one
+  `VirtualProtect`; Wine refuses one across two views, and the block-by-block retry made all 32
+  blocks read-only. Unlike `guard`, it never asked `is_view`.
+- Caught with GDB on mprotect/pkey_mprotect/mmap/munmap/mremap over the range: 32
+  `mprotect(block, 0x10000, PROT_READ)` from `NtProtectVirtualMemory` (kernelbase `VirtualProtect`)
+  on two PE threads; /proc/<pid>/maps showed the stacks `r--p` the same second, and the core's
+  faulting thread was the one at TLS 0x1_001f_f6c0.
+- Fix: `live_protect` guards only blocks `is_view` accepts (`live_title_block`), as `guard` does;
+  the others stay writable, are counted in `LIVE_NOT_TITLE`, and the first 16 are logged. The same
+  run from a blank save then passed the point: the refusals logged for 0x1_0000_0000 onwards, both
+  stacks `rw-p` throughout, no core.
+- Open: why the title names addresses below its first umem mapping, and whether the title window
+  should be reserved before Wine makes its first threads, so no Wine allocation can land in it.

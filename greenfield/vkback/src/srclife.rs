@@ -186,7 +186,7 @@ impl VulkanBackend {
         let bytes = img_bytes(&img);
         let key = self.tex_key_of(id);
         self.lazy.insert(id, (img.desc, key));
-        self.unnamed.remove(&id);
+        self.unnamed.remove(id);
         let views = self.take_views(img.image);
         self.retire_image(img, views, "image let go (source gone) while descriptors show it");
         self.texw.remove(id);

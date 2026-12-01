@@ -99,8 +99,35 @@ pub(super) fn live_reopen(at: usize) -> bool {
 /// [`cover`] does), and of those, the times one could not be covered (then told as written).
 pub(crate) static LIVE_ALIASES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Blocks vkback asked to guard that are no title memory (neither umem's nor a view, [`is_view`]),
+/// left writable: counted, the first 16 logged in full.
+pub(crate) static LIVE_NOT_TITLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether block `b` may be guarded: title memory, as [`guard`] asks of its ranges ([`is_view`]:
+/// umem's mappings, views, or nothing mapped now). Without it, a texture range the title names at
+/// 0x1_0000_0000, below its first umem mapping, covered two Wine thread stacks: `live_protect`'s
+/// whole run failed across their views, its block-by-block retry made all 32 blocks read-only, and
+/// the thread owning the upper stack faulted at once in Wine's syscall dispatcher writing its
+/// syscall frame (docs/learnings/wine-unixlib.md, "Live guards on Wine thread stacks").
+fn live_title_block(b: usize) -> bool {
+    if is_view(b * BLOCK, (b + 1) * BLOCK) {
+        return true;
+    }
+    let n = LIVE_NOT_TITLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 16 {
+        tracing::error!(
+            block = format_args!("{:#x}", b * BLOCK),
+            so_far = n + 1,
+            "vkback guards: a block asked to be guarded is no title memory (neither umem's nor a view); \
+             left writable, not guarded (counted in LIVE_NOT_TITLE)"
+        );
+    }
+    false
+}
+
 /// Makes the blocks read-only that are not already, and notes them guarded (not clean: the D3D12
-/// path's own asking still copies them once). Leaves out blocks that fail (not mapped now) and
+/// path's own asking still copies them once). Leaves out blocks that are no title memory
+/// ([`live_title_block`]), blocks that fail (not mapped now) and
 /// blocks the kernel writes or a remapping changes now (`Guards::kernel`, `Guards::changing`:
 /// [`guard`] leaves those as they are too). Called with the guards held; [`PROTECTED`] is set
 /// ahead of the protection, as [`guard`] does, so a fault in between waits for the lock.
@@ -115,7 +142,8 @@ fn live_protect(g: &mut Guards, covers: &mut BTreeMap<usize, usize>, blocks: imp
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let busy = |b: usize| g.kernel.iter().chain(&g.changing).any(|&(from, to)| from <= b && b < to);
     let asked: Vec<usize> = blocks.collect();
-    let todo: Vec<usize> = asked.iter().copied().filter(|&b| !g.protected.contains(b) && !busy(b)).collect();
+    let todo: Vec<usize> =
+        asked.iter().copied().filter(|&b| !g.protected.contains(b) && !busy(b) && live_title_block(b)).collect();
     let set = |from: usize, to: usize| {
         if super::gpu_only_blocks(from, to) {
             return true;
@@ -314,3 +342,61 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize)> {
     merged
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION,
+        MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY, PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc,
+        VirtualFree, VirtualQuery,
+    };
+
+    fn protection(at: usize) -> u32 {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        assert_ne!(unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) }, 0);
+        info.Protect
+    }
+
+    /// Private memory vkback names (Wine's thread stacks at the start of the title window,
+    /// wine-unixlib.md) stays writable and is counted; a view asked in the same call is guarded.
+    #[test]
+    fn live_guards_leave_memory_that_is_no_title_memory_writable() {
+        use std::sync::atomic::Ordering::Relaxed;
+        // SAFETY: a fresh private allocation of two blocks, freed at the end.
+        let private =
+            unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(private, 0);
+        // SAFETY: a pagefile section of two blocks, mapped read-write, unmapped at the end.
+        let view = unsafe {
+            let section =
+                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (2 * BLOCK) as u32, std::ptr::null());
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize
+        };
+        assert_ne!(view, 0);
+        let refused = LIVE_NOT_TITLE.load(Relaxed);
+        let blocks = [private / BLOCK, private / BLOCK + 1, view / BLOCK, view / BLOCK + 1];
+        {
+            let mut g = guards();
+            let mut l = live();
+            live_protect(&mut g, &mut l.covers, blocks.into_iter());
+        }
+        assert_eq!(protection(private), PAGE_READWRITE);
+        assert_eq!(protection(private + BLOCK), PAGE_READWRITE);
+        // Other tests may count refusals of their own meanwhile, never fewer than ours.
+        assert!(LIVE_NOT_TITLE.load(Relaxed) >= refused + 2);
+        // SAFETY: our private memory, writable as before.
+        unsafe { ((private + BLOCK + 8) as *mut u8).write_volatile(1) };
+        assert_eq!(protection(view), PAGE_READONLY);
+        assert_eq!(protection(view + BLOCK), PAGE_READONLY);
+        // Before the view goes, as the runtime does: the address may be another test's the moment it is free.
+        title_memory_unmapping(view, 2 * BLOCK);
+        // SAFETY: our view and our allocation.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ });
+            VirtualFree(private as *mut _, 0, MEM_RELEASE);
+        }
+    }
+}

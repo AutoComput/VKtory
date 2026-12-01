@@ -394,6 +394,42 @@ write-combined space go to VRAM. `UMEM_PLACE`, `UMEM_VRAM_MAX_MB`, `VICTORY_UMEM
 - Census: `UMEM_MEMREPORT` memory line "GPU-written arena images ..." (vkback rtsize.rs, umem census.rs `under`/`pieces`);
   ~1.2 ms per report (median, max 4.9 ms) on the renderer thread.
 
+## Chunks without export: the title's CPU views mmap the driver's DRM fd (rtinplace, 2026-12-01)
+
+Not on main: this describes branch greenfield/rtinplace (not merged). Main still exports its chunks (OPAQUE_FD).
+
+- **Why chunks must not be exported for render targets in place** (*Solid*, RADV 26.3.1 source + probe
+  <scratch>/rtinplace/probe/probe.c under VVL): an image bound to exported memory must declare the handle type
+  (VUID-vkBindImageMemory-memory-02728). RADV then (a) requires a dedicated allocation for every external image whose
+  tiling is not LINEAR, whatever the handle type (radv_device.c `requiresDedicatedAllocation = external_handle_types &&
+  tiling != LINEAR`, VUID-01445; the reason is the BO metadata `radv_GetMemoryFdKHR` writes for importers), and (b)
+  turns DCC and HTILE off for every external image (radv_image.c `radv_use_dcc_for_image` unless DRM-modifier tiling,
+  `radv_use_htile_for_image` requires `!external_handle_types`; RADEON_SURF_SHAREABLE). Sparse + external images are
+  refused (radv_formats.c `get_external_image_format_properties`). LINEAR + OPAQUE_FD binds cleanly, but depth cannot be
+  linear (FORMAT_NOT_SUPPORTED for D32, D32S8). OPTIMAL colour and depth on plain memory at an offset: clean.
+- **How the CPU views work without export** (*Solid*, probe alias.c): plain HOST_VISIBLE memory, vkMapMemory once; the
+  kernel's description of that mapping (`PROCMAP_QUERY` ioctl on /proc/self/maps, Linux 6.11+) names the render node
+  and the BO's mmap offset; `mmap(MAP_SHARED|MAP_FIXED)` of RADV's own render-node fd at that offset works at any
+  further address, coherent both ways. Dead ends: `mremap(old, 0, ...)` duplication fails with EFAULT (TTM mappings are
+  VM_PFNMAP/VM_DONTEXPAND); our own `open()` of the node cannot map the offset (EACCES: DRM grants mmap offsets per open
+  file); VK_EXT_map_memory_placed maps whole memories only on RADV (`memoryMapRangePlaced` unsupported).
+  **The DRM fd maps only from a BO's first page** (amdgpu's mmap is `drm_gem_mmap`, an exact lookup of the object's
+  offset: EINVAL for offset + 64 KiB). A piece further into a chunk is mapped together with the bytes before it at a
+  free address, moved to the title address with `mremap` (same size: a move, which VM_PFNMAP allows) and the prefix
+  unmapped. Cost (umem bench, release): re-pointing a 64 KiB CPU view 7-9 us against 3-4 us through the dma-buf.
+  The fd is matched by the node file's st_dev/st_ino (what /proc reports, 0:9 here), not the char device's st_rdev.
+- **This depends on RADV/libdrm internals, outside the Vulkan spec but not against it:** libdrm `amdgpu_bo_cpu_map`
+  mmaps the device fd at the BO's offset, and we find that fd (by device number, and by mapping a test allocation both
+  ways) and the offset through /proc. The validation layers see nothing of the extra mappings. A driver that does it
+  differently fails umem's setup check (`chunk.rs` `Mode::pick`) and umem exports its chunks as before (loud line at
+  start; render targets then stay in the arena). `UMEM_CHUNK_EXPORT=1` forces that fallback (rule 41).
+- Code: greenfield/rtinplace 3273b3716 (umem `chunk.rs`; `make_linear_in_place` on plain memory: no external info,
+  PREINITIALIZED -> GENERAL keeps the contents per spec). Validation runs: <scratch>/rtinplace/report.md.
+- Reference for aliasing once targets are in place (vkd3d-proton command.c): an enhanced texture barrier with
+  LayoutBefore UNDEFINED becomes an oldLayout UNDEFINED transition (discard; metadata initialised), with or without the
+  DISCARD flag (FIXME there); a legacy aliasing barrier is only a memory barrier, and the UNDEFINED transition is
+  deferred to the activating full-subresource command (full clear, full CopyResource, Discard).
+
 ## Fork hints from issue #17 (VIctory-xmem, a contributor's RX 9070, 2026-12-01): page churn and texture slack
 
 Measured on the xmem fork's D3D12 path, not on greenfield: hints for our placement and arena design, not facts about

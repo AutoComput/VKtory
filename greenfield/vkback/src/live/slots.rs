@@ -67,12 +67,26 @@ impl Live {
 
     fn slot_reads_inner(&mut self, slots: &[SlotRead], seq: u64) {
         self.ev_counts[4] += slots.len() as u64;
-        let mut written = 0u64;
+        let (ps, pe) = self.be.primary_view_heap();
+        self.slot_cache.set_primary(ps, pe);
+        let tracing = self.trace.is_some();
+        let index_slots = self.be.index_slots;
+        let (mut hits, mut not_view, mut written) = (0u64, 0u64, 0u64);
         for r in slots {
-            // A read the PE side left out (`VICTORY_VKBACK_DEDUPE=check`, address bit 63): not
-            // processed (as with the dedupe on), only checked: it must neither change the slot
-            // nor touch a depth twin.
-            if r.addr & DEDUPED != 0 {
+            let known_index = if !tracing && r.addr >= ps && r.addr < pe && (r.addr & 31) == 0 {
+                let index = ((r.addr - ps) >> 5) as u32;
+                if let Some(cached) = self.slot_cache.primary_slot_mut(index)
+                    && *cached == r.words
+                {
+                    hits += 1;
+                    self.be.slot_read_at_index(r.addr, index);
+                    continue;
+                }
+                Some(index)
+            } else if r.addr & DEDUPED != 0 {
+                // A read the PE side left out (`VICTORY_VKBACK_DEDUPE=check`, address bit 63): not
+                // processed (as with the dedupe on), only checked: it must neither change the slot
+                // nor touch a depth twin.
                 let a = r.addr & !DEDUPED;
                 self.dedupe_check[0] += 1;
                 if !self.slot_cache.holds(a, r.words) {
@@ -82,24 +96,23 @@ impl Live {
                     self.dedupe_check[2] += 1;
                 }
                 continue;
-            }
-            let slot = self.slot_cache.slot_mut(r.addr);
-            // The words this slot last resolved to a view (or NotAView) with: nothing to resolve
-            // or write again, only the read to note (precise sync's epoch read set).
-            if self.trace.is_none()
-                && let Some(cached) = slot.as_ref()
-                && **cached == r.words
-            {
-                self.ev_counts[6] += 1;
-                self.be.slot_read_at(r.addr);
-                continue;
-            }
+            } else {
+                if !tracing
+                    && let Some(cached) = self.slot_cache.slot_mut(r.addr)
+                    && *cached == r.words
+                {
+                    hits += 1;
+                    self.be.slot_read_at(r.addr);
+                    continue;
+                }
+                None
+            };
             // A slot nulled because its placed texture was superseded, read with the words it had
             // then: left null at the index slots, written again when a list reads it (a draw's
             // table), as victory-gpu makes such a record's texture only at its first use
             // (`VulkanBackend::supersede_placed`). Other words: an ordinary write.
             if !self.stale_words.is_empty() {
-                if self.be.index_slots && self.stale_words.get(&r.addr) == Some(&r.words) {
+                if index_slots && self.stale_words.get(&r.addr) == Some(&r.words) {
                     self.be.retry_dropped(r.addr, "slot of a superseded placed texture read with its old words at the index slots (null until a list reads it)");
                     continue;
                 }
@@ -115,11 +128,11 @@ impl Live {
                 line.truncate(400);
                 let _ = writeln!(t, "{line}");
             }
-            self.be.slot_read_at(r.addr);
-            if self.trace.is_some()
-                && let Some(cached) = slot.as_ref()
-                && **cached == r.words
-            {
+            match known_index {
+                Some(index) => self.be.slot_read_at_index(r.addr, index),
+                None => self.be.slot_read_at(r.addr),
+            }
+            if tracing && self.slot_cache.holds(r.addr, r.words) {
                 continue;
             }
             // Cached: slots that resolved, and slots whose words are no view at all (`NotAView`: the tag alone
@@ -137,24 +150,35 @@ impl Live {
                     true
                 }
                 ResolvedRef::NotAView(_) => {
-                    (self.ev_counts[7], self.ev_counts[8]) = (self.ev_counts[7] + 1, self.ev_counts[8] + u64::from(self.be.index_slots));
+                    not_view += 1;
                     true
                 }
                 _ => {
-                    (self.ev_counts[7], self.ev_counts[8]) = (self.ev_counts[7] + 1, self.ev_counts[8] + u64::from(self.be.index_slots));
+                    not_view += 1;
                     false
                 }
             };
-            match (slot, cache_words) {
-                (Some(c), true) => *c = r.words,
-                // `remove`, not a zero store: an odd address's entry goes (zeros would read as a hit).
-                (Some(_), false) => self.slot_cache.remove(r.addr),
-                (None, true) => self.slot_cache.insert(r.addr, r.words),
-                (None, false) => {}
+            if let Some(index) = known_index {
+                if let Some(cached) = self.slot_cache.primary_slot_mut(index) {
+                    *cached = if cache_words { r.words } else { [0; 3] };
+                }
+            } else {
+                match (self.slot_cache.slot_mut(r.addr), cache_words) {
+                    (Some(c), true) => *c = r.words,
+                    // `remove`, not a zero store: an odd address's entry goes (zeros would read as a hit).
+                    (Some(_), false) => self.slot_cache.remove(r.addr),
+                    (None, true) => self.slot_cache.insert(r.addr, r.words),
+                    (None, false) => {}
+                }
             }
-            self.be.write_slot_uncounted(r.addr, r.words, resolved);
+            self.be.write_slot_uncounted_at(r.addr, known_index, r.words, resolved);
             written += 1;
             self.forget_slots();
+        }
+        self.ev_counts[6] += hits;
+        self.ev_counts[7] += not_view;
+        if index_slots {
+            self.ev_counts[8] += not_view;
         }
         self.be.pf_count_n("be: write_view (descriptor writes; count only)", written);
     }

@@ -117,6 +117,9 @@ pub extern "system" fn CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
+    if hwnd.is_null() {
+        window_call_failed("CreateWindowExW", &class_w(class));
+    }
     hook(hwnd);
     if parent.is_null() && !hwnd.is_null() {
         victory_gpu::title_window_made(hwnd as usize);
@@ -146,11 +149,69 @@ pub extern "system" fn CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
+    if hwnd.is_null() {
+        window_call_failed("CreateWindowExA", &class_a(class));
+    }
     hook(hwnd);
     if parent.is_null() && !hwnd.is_null() {
         victory_gpu::title_window_made(hwnd as usize);
     }
     hwnd
+}
+
+/// The title's window class registration, forwarded; a failure is logged with its error code. The
+/// title stops on its own assert when this fails (TASKS: "The title stops at start: its window class
+/// registration fails"), and only the code says why.
+pub extern "system" fn RegisterClassExW(class: *const wm::WNDCLASSEXW) -> u16 {
+    // SAFETY: the title's own argument, forwarded.
+    let atom = unsafe { wm::RegisterClassExW(class) };
+    if atom == 0 {
+        // SAFETY: the title's class description, valid for this call.
+        let name = if class.is_null() { "(no class)".into() } else { class_w(unsafe { (*class).lpszClassName }) };
+        window_call_failed("RegisterClassExW", &name);
+    }
+    atom
+}
+
+/// See [`RegisterClassExW`].
+pub extern "system" fn RegisterClassExA(class: *const wm::WNDCLASSEXA) -> u16 {
+    // SAFETY: the title's own argument, forwarded.
+    let atom = unsafe { wm::RegisterClassExA(class) };
+    if atom == 0 {
+        // SAFETY: the title's class description, valid for this call.
+        let name = if class.is_null() { "(no class)".into() } else { class_a(unsafe { (*class).lpszClassName }) };
+        window_call_failed("RegisterClassExA", &name);
+    }
+    atom
+}
+
+/// A window call that failed: the call, the class and `GetLastError`, as a rule-32 error.
+fn window_call_failed(call: &str, class: &str) {
+    // SAFETY: no preconditions; read right after the failed call.
+    let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    crate::loud::fail("a window call of the title failed (host error code in the line)", || {
+        format!("{call} for class {class}: GetLastError {code} ({code:#x})")
+    });
+}
+
+/// A class given by name or as an atom (`MAKEINTATOM`: below 0x10000).
+fn class_w(class: PCWSTR) -> String {
+    if (class as usize) < 0x1_0000 {
+        return format!("atom {:#x}", class as usize);
+    }
+    // SAFETY: a class name is a NUL-terminated string from the title.
+    let len = (0..).take_while(|&i| unsafe { *class.add(i) } != 0).count();
+    // SAFETY: `len` units before the NUL.
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(class, len) })
+}
+
+/// See [`class_w`].
+fn class_a(class: PCSTR) -> String {
+    if (class as usize) < 0x1_0000 {
+        return format!("atom {:#x}", class as usize);
+    }
+    // SAFETY: a class name is a NUL-terminated string from the title.
+    unsafe { std::ffi::CStr::from_ptr(class.cast()) }.to_string_lossy().into_owned()
 }
 
 /// A console title sizes its window to its render target (3840x2160 on a Series X) and owns the
@@ -395,6 +456,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(UnregisterAppConstrainedChangeNotification),
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
+            hle_export!(RegisterClassExW),
+            hle_export!(RegisterClassExA),
         ],
     }
 }

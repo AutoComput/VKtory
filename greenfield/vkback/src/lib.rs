@@ -62,6 +62,7 @@ mod slotwrite;
 mod skiplist;
 mod pixprobe;
 mod imgview;
+mod idle;
 mod residency;
 mod srclife;
 mod fill;
@@ -360,7 +361,7 @@ pub struct VulkanBackend {
     /// slots name each image, the images no slot names (since when, which frame), the frame count.
     lazy: HashMap<u64, (ResourceDesc, frame::texture::TexKey)>,
     naming: HashMap<u64, u32>,
-    unnamed: HashMap<u64, (std::time::Instant, u64)>,
+    unnamed: idle::Unnamed,
     frame_no: u64,
     room_at: (std::time::Instant, bool),
     /// When the command pool was last trimmed (`trim_pool`).
@@ -536,7 +537,7 @@ pub struct VulkanBackend {
     inflight_temps: Vec<(u64, Vec<Buf>)>,
     /// Live: textures by console tiling (linear, swizzled, XOR host-rendered, other, XOR from title memory) at creation.
     pub tex_tiling: [u64; 5],
-    pub tex_in_place: u64,
+    pub(crate) tex_in_place: imgmake::InPlace,
     /// The pipeline cache (saved under ~/.cache/victory/vkback, `pipejob`), and when it was last
     /// saved with how many pipelines built then.
     pcache: vk::PipelineCache,
@@ -770,7 +771,7 @@ impl VulkanBackend {
                 slot_img: Vec::new(),
                 lazy: HashMap::new(),
                 naming: HashMap::new(),
-                unnamed: HashMap::new(),
+                unnamed: Default::default(),
                 frame_no: 0,
                 room_at: (std::time::Instant::now(), true),
                 pool_trimmed: std::time::Instant::now(),
@@ -877,7 +878,7 @@ impl VulkanBackend {
                 setup_bytes: 0,
                 inflight_temps: vec![],
                 tex_tiling: [0; 5],
-                tex_in_place: 0,
+                tex_in_place: Default::default(),
                 pcache: vk::PipelineCache::null(),
                 pcache_path: None,
                 pcache_off: None,
@@ -1919,9 +1920,7 @@ impl VulkanBackend {
     fn used_now(&mut self, id: u64) {
         // Row 5 parity question: a partly filled texture used as a copy's source (data, not only sampled).
         self.life.partial_copied += u64::from(self.texw.is_partial(id));
-        if let Some(u) = self.unnamed.get_mut(&id) {
-            *u = (std::time::Instant::now(), self.frame_no);
-        }
+        self.unnamed.touch(id, std::time::Instant::now(), self.frame_no);
     }
 
     fn build_pipeline(&mut self, id: u64) -> Result<(), pipewait::NotMade> {
@@ -3070,7 +3069,7 @@ impl Backend for VulkanBackend {
                     }
                     match self.make_image(&d, obj.id, Some(frame::texture::TexKey::Object(obj.id))) {
                         Ok(i) => {
-                            self.images.insert(obj.id, i);
+                            self.image_made(obj.id, i);
                             // Written by the GPU: what views placed at its address show (`alias_at`).
                             if d.flags & 7 != 0
                                 && let Some(a) = r.address.or(obj.addresses.first().copied()).or_else(|| r.heap.and_then(|(h, off)| self.cfg.heap_addrs.get(&h).map(|b| b + off)))
@@ -3079,9 +3078,6 @@ impl Backend for VulkanBackend {
                                     self.at_zero.2 += 1;
                                 }
                                 self.targets.insert(a, obj.id);
-                            }
-                            if self.live {
-                                self.unnamed.insert(obj.id, (std::time::Instant::now(), self.frame_no));
                             }
                         }
                         Err(e) => self.note("image creation failed", || format!("{:#x}: {e}", obj.id)),
@@ -3144,7 +3140,7 @@ impl Backend for VulkanBackend {
         self.targets.remove(id);
         self.naming.remove(&id);
         crate::slotwrite::destroyed(id, self.frame_no);
-        self.unnamed.remove(&id);
+        self.unnamed.remove(id);
         self.buffers.remove(&id);
         self.pipelines.remove(&id);
         // A pipeline being made for it is dropped when it comes (`collect_made`).
@@ -3663,7 +3659,7 @@ impl Backend for VulkanBackend {
         }
         // Live never reads the issues per list (the replay report that did is gone; the non-live branch
         // goes with the other `live == false` paths, TASKS "Retire the file-capture toolchain").
-        let issues = if self.live { BTreeMap::new() } else { self.issues.iter().map(|(k, v)| (k.clone(), v.n)).collect() };
+        let issues = if self.live { BTreeMap::new() } else { self.issues.iter().map(|(k, v)| (k.to_owned(), v.n)).collect() };
         self.list_start = (self.dispatches, self.draws, self.indirects, issues);
         // Taped for the recording threads in live batches (tape.rs); per-op mode submits real ones itself.
         self.vk.list_taping.set(self.vk.taping(self.live && self.batch && !self.qstats && self.submitter.is_some()));
@@ -3697,7 +3693,7 @@ impl Backend for VulkanBackend {
             for (k, v) in self.issues.iter().filter(|_| !self.live) {
                 let d = v.n - is0.get(k).copied().unwrap_or(0);
                 if d > 0 {
-                    st.issues.insert(k.clone(), d);
+                    st.issues.insert(k.to_owned(), d);
                 }
             }
         }

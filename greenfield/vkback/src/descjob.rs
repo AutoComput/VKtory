@@ -62,8 +62,8 @@ pub(crate) const ALL_BINDINGS: u16 = 0x1ff;
 ///   so initial mask `0` matches `dbuf0`.
 /// - Marking: every non-null descriptor write to `dbuf0` ORs its binding bits via `queue_desc`
 ///   (-> `aside_mark_desc`) or `run_job` (`BufJob::write_mask`).
-/// - Clearing: bits clear only when `write_null_slot` (-> `aside_take_dirty`)
-///   queues `Job::Null { index, mask }` for all dirty bits, or when a synchronous `BufJob` fails
+/// - Clearing: bits clear only when `write_null_slot` (-> `aside_null_slot`)
+///   queues `Job::Null` for all dirty bits, or when a synchronous `BufJob` fails
 ///   (`Located::Uncommitted` / `Located::Short`) and nulls `j.null_mask`.
 /// - Fallback: any `index >= RAW_TWIN` returns `ALL_BINDINGS` (`0x1ff`), never skipping a null write.
 /// - Enforced: `queue_write` reports a write to `dbuf0` that comes neither from `queue_desc` nor from a
@@ -199,8 +199,9 @@ impl BufJob {
 pub(crate) enum Job {
     /// Bytes at an offset of buffer `sel` (0 resources, 1 samplers, 2 stride table).
     Bytes { sel: u8, len: u8, off: u64, data: [u8; crate::DESC_MAX] },
-    /// Null descriptors in the dirty `mask` bindings of `index` (`write_null_slot`).
-    Null { index: u32, mask: u16 },
+    /// Null descriptors in the dirty `mask` bindings of `index` (`write_null_slot`), with an
+    /// optional stride+address update fused into the same job.
+    Null { index: u32, mask: u16, stride_entry: Option<u32> },
     Buf(BufJob),
 }
 
@@ -318,7 +319,12 @@ impl Ctx {
     pub(crate) fn run(&self, job: &Job, mem: Option<&umem::Memory>, out: &mut Sink, notes: &mut Notes) -> Located {
         match job {
             Job::Bytes { sel, len, off, data } => out(*sel, *off, &data[..*len as usize]),
-            &Job::Null { index, mask } => self.null_slot(out, index, mask),
+            &Job::Null { index, mask, stride_entry } => {
+                Self::run_null_stride(out, index, stride_entry);
+                if mask != 0 {
+                    self.null_slot(out, index, mask);
+                }
+            }
             Job::Buf(b) => {
                 if let Some(e) = b.entry {
                     let va = if b.cbv { 0 } else { b.addr };
@@ -329,6 +335,13 @@ impl Ctx {
             }
         }
         Located::Yes
+    }
+
+    fn run_null_stride(out: &mut Sink, index: u32, stride_entry: Option<u32>) {
+        if let Some(e) = stride_entry {
+            out(2, u64::from(index) * 4, &e.to_le_bytes());
+            out(2, VIEW_ADDRESSES + u64::from(index) * 8, &0u64.to_le_bytes());
+        }
     }
 
     /// `write_null_slot`'s bytes: null descriptors in the bindings `mask` names.
@@ -497,6 +510,20 @@ impl Aside {
         self.collecting
     }
 
+    /// Takes `index`'s dirty mask and collects a fused `Job::Null` when collecting; returns `Some(mask)`
+    /// only when there is work to run immediately (`collecting == false`), or `None` for no-op / collected.
+    fn collect_null(&mut self, index: u32, stride_entry: Option<u32>) -> Option<u16> {
+        let mask = self.dirty.take(index);
+        if mask == 0 && stride_entry.is_none() {
+            return None;
+        }
+        if self.collecting {
+            self.jobs.push(Job::Null { index, mask, stride_entry });
+            return None;
+        }
+        Some(mask)
+    }
+
     /// The collected jobs as the next batch for the helper (`into`: an emptied vector to collect
     /// into from here on), None when there is nothing to send. Collecting stays as it is: what
     /// is written while the helper has this batch must come after it.
@@ -631,9 +658,13 @@ impl VulkanBackend {
         self.aside.borrow_mut().dirty.mark_desc(binding, index);
     }
 
-    #[inline]
-    pub(crate) fn aside_take_dirty(&self, index: u32) -> u16 {
-        self.aside.borrow_mut().dirty.take(index)
+    /// Takes `index`'s dirty-binding mask and pushes a null job (with optional stride+address
+    /// update) in one borrow, skipping collection entirely when nothing is dirty or owed.
+    pub(crate) fn aside_null_slot(&mut self, index: u32, stride_entry: Option<u32>) {
+        let mask = self.aside.borrow_mut().collect_null(index, stride_entry);
+        if let Some(mask) = mask {
+            self.desc_job(Job::Null { index, mask, stride_entry });
+        }
     }
 
     /// Runs `job` now, or collects it while an Execute's slots are made aside.
@@ -643,13 +674,15 @@ impl VulkanBackend {
 
     /// `desc_job`; `now`: run here even while collecting (its bytes are still collected, in order).
     pub(crate) fn run_job(&mut self, mut job: Job, now: bool) -> Located {
-        if let Job::Buf(ref mut b) = job {
+        {
             let mut a = self.aside.borrow_mut();
-            b.null_mask = a.dirty.get(b.index);
-            a.dirty.mark(b.index, b.write_mask());
-        }
-        if !now && self.aside.borrow_mut().collect(job) {
-            return Located::Yes;
+            if let Job::Buf(ref mut b) = job {
+                b.null_mask = a.dirty.get(b.index);
+                a.dirty.mark(b.index, b.write_mask());
+            }
+            if !now && a.collect(job) {
+                return Located::Yes;
+            }
         }
         // The order rule's check (audit A0): a job run here while the helper still has a batch can
         // be overwritten by that batch's older bytes for the same slot. (A `now` job while
@@ -698,10 +731,7 @@ impl VulkanBackend {
 
     fn merge_notes(&mut self, notes: Notes) {
         for (k, c, d) in notes.0 {
-            match self.issues.get_mut(k) {
-                Some(e) => e.add(c, d),
-                None => self.issues.entry(k.to_owned()).or_default().add(c, d),
-            }
+            self.issues.add(k, c, d);
         }
     }
 
@@ -916,5 +946,34 @@ mod tests {
             collect(ALL_BINDINGS),
             vec![(0, 10), (1, 10), (2, 10), (3, 10), (4, 10), (5, 10), (6, 10), (4, 10 + crate::RAW_TWIN), (5, 10 + crate::RAW_TWIN)]
         );
+    }
+
+    #[test]
+    fn collect_null_and_stride_writes_fuse_or_skip_empty() {
+        let mut a = Aside { collecting: true, ..Default::default() };
+        // Clean slot with no stride update pushes nothing.
+        assert_eq!(a.collect_null(5, None), None);
+        assert!(a.jobs.is_empty());
+
+        // Clean slot with owed stride zero or addr==0 entry collects a single fused Job::Null.
+        assert_eq!(a.collect_null(5, Some(0x8000_0004)), None);
+        a.dirty.mark_desc(4, 5);
+        assert_eq!(a.collect_null(5, Some(0)), None);
+        a.dirty.mark_desc(6, 6);
+        assert_eq!(a.collect_null(6, None), None);
+        assert!(matches!(
+            a.jobs.as_slice(),
+            [
+                Job::Null { index: 5, mask: 0, stride_entry: Some(0x8000_0004) },
+                Job::Null { index: 5, mask: 16, stride_entry: Some(0) },
+                Job::Null { index: 6, mask: 64, stride_entry: None },
+            ]
+        ));
+
+        let mut writes = Vec::new();
+        Ctx::run_null_stride(&mut |sel, off, bytes| writes.push((sel, off, bytes.to_vec())), 5, Some(0x8000_0004));
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0], (2, 20, 0x8000_0004u32.to_le_bytes().to_vec()));
+        assert_eq!(writes[1], (2, crate::VIEW_ADDRESSES + 40, 0u64.to_le_bytes().to_vec()));
     }
 }

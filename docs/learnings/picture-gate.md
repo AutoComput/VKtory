@@ -40,11 +40,10 @@ each found by the maintainer watching a run, and bisect3 needed the maintainer t
   mean 183-196 of 255, +3.65 stops against the dark 9d5f4a85 picture, EV -6.8). See finding 8.
 - **runs/g1-main-prison and g2-timeline are void as pictures:** the maintainer, at the PC for validate2, took the windows
   for their own, walked around with the pad and closed g2 (confirmed by the maintainer). Finding 1.
-- **No approved reference yet:** refs/ is empty, so `GATE=1` answers NO EVIDENCE (exit 2) until the maintainer
-  approves a set. Proposed: `refs/proposed/main-3feb65cf` (prison/cell from runs/ref-prison-1, EV -5.5; boat/deck
-  from runs/ref-boat-1, EV -12.6). The boat close-up has no candidate that is right (dark on 9d5f4a85, washed out on
-  3feb65cf; both wrong against the PS5 picture, the roadmap): the washed-out one is kept under
-  `refs/proposed/not-for-approval/`, the dark ones in set1.
+- **Approved references (2026-12-01, the maintainer looked at them):** `refs/prison/cell` and `refs/boat/deck`, from
+  main b129dd461 (linear-inplace's main runs, prison world 32 s, boat world 130 s; proposed tag `li-main`). Gate runs
+  answer PASS/FAIL against them. Older candidates stay under `refs/proposed/` (main-3feb65cf, main75/76, set1); the
+  boat close-up still has no right candidate (the roadmap), `refs/proposed/not-for-approval/`.
 
 ## What the gate checks
 

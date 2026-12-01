@@ -41,6 +41,11 @@ the platform layer, not emulation.
    and move each into its own file. Moving a few functions or squeezing lines to get under a count is
    not a split. A file that really holds one responsibility too large to split gets an exception: its
    line in `oversize.txt` carries ` -- <why it cannot be split>`, and the maintainer approves it.
+   **The line count is the canary, not the problem:** it says a file collects responsibilities that
+   belong apart. So code goes where its responsibility and coupling put it, never where the order it
+   was written in or the room left under a count would: new code joins the file whose responsibility
+   it is, and a new file is made only for a new responsibility. A file near its limit is not avoided
+   by putting the next addition elsewhere; it gets the responsibility review and refactor first.
    *Check:* vkback's `tests/policy.rs`; current offenders are listed with their line counts in
    `greenfield/tools/policy/oversize.txt` (debt without a reason, exceptions with one) and fail when
    they grow; a debt count is never raised.

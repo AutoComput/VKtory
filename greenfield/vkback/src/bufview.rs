@@ -108,9 +108,8 @@ impl VulkanBackend {
         // A view of address 0 (a null CBV, an unset buffer view) reads as null, as the D3D12 path's
         // "buffer None"; returning without a write left the slot's previous descriptor in place.
         if addr == 0 {
-            stride_now(self);
             self.note("buffer view of address 0 (null)", || format!("slot {index} len {len}"));
-            self.write_null_slot(index);
+            self.write_null_slot_with_stride(index, st.map(|_| entry));
             return false;
         }
         // A view that does not start on 4 bytes is no storage buffer the GPU can take (bound in

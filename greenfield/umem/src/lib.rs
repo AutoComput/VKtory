@@ -10,7 +10,7 @@ mod freelist;
 pub mod lookup;
 mod bindlog;
 /// The bind log (`UMEM_BINDLOG`) for the renderer's own lines on the same clock (`bindlog_line`).
-pub use bindlog::{line as bindlog_line, on as bindlog_on};
+pub use bindlog::{dropped as bindlog_dropped, line as bindlog_line, on as bindlog_on};
 pub mod memreport;
 pub mod census;
 pub mod lockwait;

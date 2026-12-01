@@ -66,6 +66,44 @@ fn pair_line(p: &HashMap<(usize, usize), u64>, parts: &[(&str, &dyn Fn(usize, us
 }
 
 impl VulkanBackend {
+    /// Pairs of GPU-written textures with the same description over one physical page at different title
+    /// addresses, and their shared MB. The stats line shows these too (the census needs UMEM_MEMREPORT).
+    pub(crate) fn shared_same_desc(&self) -> (u64, u64) {
+        let Some(tm) = self.tm.as_ref() else { return (0, 0) };
+        let mut groups: Vec<(ResourceDesc, Vec<(u64, u64, usize)>)> = Vec::new();
+        let mut owners: Vec<u64> = Vec::new();
+        for (id, img) in &self.images {
+            if img.desc.flags & 7 == 0 || !self.arena_of.contains_key(&img.image) {
+                continue;
+            }
+            let Some(a) = self.targets.own(*id).filter(|&a| a != 0) else { continue };
+            let len = frame::texture::console_layout(&img.desc).map(|l| l.size).unwrap_or_else(|| img_bytes(img));
+            let mut pieces = vec![];
+            tm.m.pieces(a, len, &mut pieces);
+            if pieces.is_empty() {
+                continue;
+            }
+            let index = owners.len();
+            owners.push(a);
+            if let Some((_, spans)) = groups.iter_mut().find(|(d, _)| *d == img.desc) {
+                spans.extend(pieces.iter().map(|p| (p.backing, p.len, index)));
+            } else {
+                groups.push((img.desc, pieces.iter().map(|p| (p.backing, p.len, index)).collect()));
+            }
+        }
+        let mut count = 0u64;
+        let mut bytes = 0u64;
+        for (_, spans) in groups {
+            for ((a, b), n) in pairs(spans) {
+                if owners[a] != owners[b] {
+                    count += 1;
+                    bytes += n;
+                }
+            }
+        }
+        (count, mb(bytes))
+    }
+
     /// The census line (memory report, every few seconds: never per frame).
     pub(crate) fn rtsize_report(&self) -> String {
         let started = std::time::Instant::now();

@@ -243,20 +243,36 @@ impl ResourceDesc {
         }
     }
     pub fn parse(b: &[u8]) -> Option<ResourceDesc> {
-        (b.len() >= Self::SIZE).then(|| ResourceDesc {
-            dimension: u32_at(b, 0),
-            alignment: u64_at(b, 8),
-            width: u64_at(b, 16),
-            height: u32_at(b, 24),
-            depth_or_array: u32_at(b, 28) as u16,
-            mips: (u32_at(b, 28) >> 16) as u16,
-            format: u32_at(b, 32),
-            samples: u32_at(b, 36),
-            quality: u32_at(b, 40),
-            layout: u32_at(b, 44),
-            flags: u32_at(b, 48),
+        (b.len() >= Self::SIZE).then(|| {
+            let w: [u32; 14] = std::array::from_fn(|i| u32_at(b, i * 4));
+            Self::from_words(&w)
         })
     }
+
+    /// Decodes a `ResourceDesc` directly from 14 little-endian `u32` words (matching `parse`).
+    #[inline]
+    pub fn from_words(w: &[u32; 14]) -> ResourceDesc {
+        ResourceDesc {
+            dimension: w[0],
+            alignment: u64::from(w[2]) | (u64::from(w[3]) << 32),
+            width: u64::from(w[4]) | (u64::from(w[5]) << 32),
+            height: w[6],
+            depth_or_array: w[7] as u16,
+            mips: (w[7] >> 16) as u16,
+            format: w[8],
+            samples: w[9],
+            quality: w[10],
+            layout: w[11],
+            flags: w[12],
+        }
+    }
+
+    /// The `flags` field (`w[12]`) of a 14-word `ResourceDesc` without decoding the rest.
+    #[inline]
+    pub const fn flags_of_words(w: &[u32; 14]) -> u32 {
+        w[12]
+    }
+
     pub fn is_buffer(&self) -> bool {
         self.dimension == 1
     }
@@ -267,6 +283,38 @@ impl ResourceDesc {
 #[cfg(test)]
 mod layout {
     use std::mem::{offset_of, size_of};
+
+    #[repr(C)]
+    struct ResourceDescRaw {
+        dimension: u32,
+        _pad: u32,
+        alignment: u64,
+        width: u64,
+        height: u32,
+        depth_or_array: u16,
+        mips: u16,
+        format: u32,
+        samples: u32,
+        quality: u32,
+        layout: u32,
+        flags: u32,
+        _tail: u32,
+    }
+
+    #[test]
+    fn from_words_matches_parse_and_flags_offset() {
+        let w: [u32; 14] = [3, 0x1111, 0x10000, 0, 1920, 0, 1080, (5 << 16) | 6, 87, 1, 0, 2, 0x5, 0x2222];
+        let mut bytes = [0u8; 56];
+        for (i, word) in w.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let parsed = super::ResourceDesc::parse(&bytes).unwrap();
+        let direct = super::ResourceDesc::from_words(&w);
+        assert_eq!(parsed, direct);
+        assert_eq!(super::ResourceDesc::flags_of_words(&w), parsed.flags);
+        assert_eq!(size_of::<ResourceDescRaw>(), super::ResourceDesc::SIZE);
+        assert_eq!(offset_of!(ResourceDescRaw, flags), 12 * 4);
+    }
 
     #[repr(C)]
     struct IndexBufferView { location: u64, size: u32, format: u32 }

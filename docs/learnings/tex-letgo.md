@@ -141,3 +141,25 @@ An image is let go only when `naming` (slot_set's per-index count) is 0 and the 
   says how many MB of the arena's free space sit in GTT blocks (one player run on 69ea30b: 1,573 of 2,712 MB, with
   GTT 13,517 of 15,662 MB, 48 MB past its line before that free space comes off).
 - **Not shown:** whether this is the whole "Black world after long sessions" (TASKS.md); it is one way to it.
+
+## The sweep's own cost: scanning every unnamed texture to let go two (2026-12-01)
+
+- **Measured (one player run, RX 9070 XT 16 GB, Ryzen 7 9800X3D, 32 GB, Mesa 26.3.1, Series X, build c94bfd0 =
+  31c20c7 + local diagnostics and CAS sharpening, ~6 min of free roam):** `tex: let go idle (sweep)` 17,189 ms over 7,289 sweeps (2.36 ms
+  each; 10-22 ms per 60 presents early, ~217 ms per 60 presents late), for ~17k textures let go in the whole run. In
+  the same run the renderer waited 4.3 s in all for remaps at presents, so the sweep cost the renderer more than the
+  remap waits. Memory line at the end: VRAM 11,291 of 14,507 MB (over its line, so the VRAM sweep ran at most
+  presents), 34-37k textures in GTT (~3 GB).
+- **Cause (code read, solid; reproduced outside the game).** `let_go` collected every unnamed texture (a clock read
+  each), sorted the idle ones, then skipped the ones in the other memory; the VRAM sweep thus sorted and skipped the
+  ~35k textures spilled to GTT at every present. The same walk in a standalone program over 35k GTT and 15k VRAM
+  entries: 3.7 ms a sweep (release build, same machine). The cost grows with what sits in GTT, not with what is let
+  go.
+- **How to spot it:** `tex: let go idle (sweep)` in the profile line well above a millisecond per sweep while the
+  memory line shows "let go idle" barely moving.
+- **After the change (idle.rs, an age queue per memory):** the same walk outside the game takes ~2 us, an
+  enter-and-remove pair ~75 ns against ~50 ns before. In the game, two player runs on the same PC and save, free roam,
+  not interleaved: before (c94bfd0, 237 stats windows) 30,466 ms over 13,260 sweeps, ~128 ms per 60 presents; after
+  (5b32ce3, the same sweep code, 206 windows) the label is never among the profile line's 24 costliest (the 24th:
+  median 4 ms per 60 presents), while textures were still let go (29,502 in the run). fps of the two runs is not
+  compared: different routes.
