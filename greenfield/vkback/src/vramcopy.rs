@@ -138,6 +138,12 @@ pub(crate) fn carry() -> bool {
     *ON.get_or_init(|| crate::envc!("VKB_VRAM_COPY").is_ok_and(|v| matches!(v.trim(), "2" | "5")))
 }
 
+/// `VKB_VRAM_COPY=4` (ab): the title memory under a texture the GPU may write may get a copy.
+fn textures_dry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envc!("VKB_VRAM_COPY").is_ok_and(|v| v.trim() == "4"))
+}
+
 fn blocks_of(addr: u64, len: u64) -> std::ops::Range<u64> {
     addr / PAGE..(addr.saturating_add(len.max(1)) + PAGE - 1) / PAGE
 }
@@ -431,19 +437,24 @@ impl crate::VulkanBackend {
     }
 
     /// The title address of root view `slot` (`listrec`'s `root_view`); an unordered one (`kind`
-    /// 'u') is a GPU write of its block. Its length is not known here: the block it begins in.
+    /// 'u') is a GPU write from there to the end of the buffer resource that holds it (its own
+    /// length is not known here), or of the block it begins in when no buffer resource holds it.
     pub(crate) fn root_view_seen(&mut self, stage: frame::backend::Stage, kind: char, slot: u32) -> Option<u64> {
         let a = self.rec.root_view(stage, slot);
         if let (Some(a), 'u') = (a, kind) {
-            self.vc_gpu_writes(a, 1, 0);
+            let len = self.buffers.values().find(|&&(base, size)| base <= a && a < base + size).map_or(1, |&(base, size)| base + size - a);
+            self.vc_gpu_writes(a, len, 0);
         }
         a
     }
 
     /// A resource of the title's at `addr`: a buffer the GPU does not write is read by it; what it
-    /// may write (render target, depth, unordered access) never gets a copy.
+    /// may write (render target, depth, unordered access) never gets a copy. With `VKB_VRAM_COPY=4`
+    /// a texture it may write is left out of that: the texture has memory of its own in the arena,
+    /// and what writes its title memory registers itself (an image bound in place, a write-back of
+    /// its texels, a copy or readback into it). Stores by address into such memory do not register.
     pub(crate) fn vc_resource(&mut self, addr: u64, size: u64, buffer: bool, flags: u32) {
-        if flags & 7 != 0 && !study() {
+        if flags & 7 != 0 && !study() && (buffer || !textures_dry()) {
             self.vc_gpu_writes(addr, size, if buffer { 4 } else { 5 });
         } else if buffer {
             self.vc_reads(addr, size);

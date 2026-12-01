@@ -203,6 +203,8 @@ impl VulkanBackend {
             return false;
         };
         let dst = (loc.device_address, tiled_bytes);
+        // The write-back stores into title memory through the window: no VRAM copy may be bound there.
+        self.vc_gpu_writes(address, tiled_bytes, 3);
         if self.texback.jobs.get(&id).is_some_and(|j| j.image == img.image && j.dst == dst) {
             return true;
         }
