@@ -5,6 +5,20 @@
 use crate::{VulkanBackend, STAGE_SIZE};
 use ash::vk;
 
+/// The stages a sync barrier makes earlier writes visible to: every command, or with
+/// `VKB_BARRIER_DST=stages` (ab) the stages the renderer's ops run in, named one by one
+/// (graphics, compute, transfer), for drivers on which a barrier to ALL_COMMANDS costs more.
+fn barrier_dst() -> vk::PipelineStageFlags2 {
+    static DST: std::sync::OnceLock<vk::PipelineStageFlags2> = std::sync::OnceLock::new();
+    *DST.get_or_init(|| {
+        if crate::envc!("VKB_BARRIER_DST").is_ok_and(|v| v.trim() == "stages") {
+            vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_TRANSFER
+        } else {
+            vk::PipelineStageFlags2::ALL_COMMANDS
+        }
+    })
+}
+
 impl VulkanBackend {
     /// Stages and write accesses of an op class (the source scope of a later barrier).
     pub(crate) fn class_scope(class: &str) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
@@ -26,7 +40,7 @@ impl VulkanBackend {
         let b = [vk::MemoryBarrier2::default()
             .src_stage_mask(if src.is_empty() { vk::PipelineStageFlags2::TOP_OF_PIPE } else { src })
             .src_access_mask(acc)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_stage_mask(barrier_dst())
             .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::DESCRIPTOR_BUFFER_READ_EXT | vk::AccessFlags2::INDIRECT_COMMAND_READ)];
         unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
         self.sync_stats.barriers += 1;

@@ -8,6 +8,7 @@
 # -Marks N  press F9 every N seconds once the world shows (a line in vk.log and <run>\shot-markN.png each)
 # -GpuProf N  N seconds after the world shows, profile one frame's GPU time by pass and title pipeline
 #           (vkback gpuprof.rs: the lines go to vk.log)
+# -Console  the console the title sees: series-x (default; it renders 3840x2160) or series-s
 # -Tables   the BCPack tables file (VICTORY_BCPACK_TABLES), when the variable is not set
 # -More     other switches (VKB_*, UMEM_*, VICTORY_*; greenfield/tools/policy/toggles.txt lists them)
 # Each start gets a run folder under %LOCALAPPDATA%\victory\runs with log.txt (the PE side) and vk.log (vkback).
@@ -19,6 +20,7 @@ param(
     [switch]$NoPress,
     [int]$Marks = 0,
     [int]$GpuProf = 0,
+    [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x',
     [string]$Tables,
     [hashtable]$More = @{}
 )
@@ -105,7 +107,7 @@ Write-Host "run folder $run"
 $log = Join-Path $run 'log.txt'
 Push-Location $root   # victory.toml is looked for here
 try {
-    $p = Start-Process -FilePath (Join-Path $bin 'victory.exe') -ArgumentList @('run', "`"$Exe`"", '--execute') `
+    $p = Start-Process -FilePath (Join-Path $bin 'victory.exe') -ArgumentList @('run', "`"$Exe`"", '--execute', '--console', $Console) `
         -RedirectStandardOutput $log -RedirectStandardError (Join-Path $run 'err.txt') -NoNewWindow -PassThru
     # The PE side's lines (stderr) say how many draws a frame has: the world shows from 1000 on.
     $err = Join-Path $run 'err.txt'

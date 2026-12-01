@@ -25,6 +25,7 @@
 # --- greenfield: vkback, vkback-unix, umem
 VKB_STRICT             option 1 = every rule-32 error (umem loud.rs, victory-hle loud.rs) aborts with its line and a stack; gates run once per branch with it (AGENTS.md rule 32d)
 VKB_FILL_PARTIAL       ab     0 = a texture fill is refused whole while any page of its memory is not mapped, instead of zeros there (fill.rs, vram-3)
+VKB_BARRIER_DST        ab     stages = sync barriers name graphics, compute and transfer as their destination instead of ALL_COMMANDS (sync.rs barrier_dst; NVIDIA barrier cost)
 VKB_CBV_SSBO           option 1 = the heap's constant views are storage buffers (shaders and layout; dxil-probe reads it too): for devices whose uniform buffers need coarser offsets than storage buffers (NVIDIA 64 against 16 bytes), where the title's constant views would nearly all need copies (layout.rs)
 VKB_COVER              debug  coverage dump of one pipeline
 VKB_CLAMP_VERIFY       debug  1 = check indirect dispatches at risk of args read early by the epoch prologue clamp (sync.rs verify_clamp, gpu-hints #5)
