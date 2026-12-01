@@ -1,6 +1,44 @@
 //! Vulkan instance/device with every feature RADV offers (the title's shaders
 //! need bindless arrays, BDA, the memory model, typed UAV access).
 use ash::{Device, Entry, Instance, vk};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+/// The pipelines' static samplers, one `VkSampler` per distinct description (NVIDIA allows only
+/// 4,000 sampler objects, `maxSamplerAllocationCount`). They are destroyed with the pool, after
+/// every pipeline layout that uses them is gone and before the device.
+pub struct SamplerPool {
+    dev: Device,
+    map: Mutex<HashMap<crate::layout::SamplerKey, vk::Sampler>>,
+}
+
+impl SamplerPool {
+    pub fn new(dev: Device) -> Self {
+        Self { dev, map: Mutex::new(HashMap::new()) }
+    }
+
+    /// The sampler of `key`, made by `make` the first time.
+    pub fn get_or_insert(&self, key: crate::layout::SamplerKey, make: impl FnOnce() -> Result<vk::Sampler, String>) -> Result<vk::Sampler, String> {
+        let mut g = umem::lockwait::lock(&self.map).unwrap_or_else(|p| p.into_inner());
+        if let Some(&s) = g.get(&key) {
+            return Ok(s);
+        }
+        let s = make()?;
+        g.insert(key, s);
+        Ok(s)
+    }
+}
+
+impl Drop for SamplerPool {
+    fn drop(&mut self) {
+        let g = self.map.get_mut().unwrap_or_else(|p| p.into_inner());
+        for (_, s) in g.drain() {
+            // SAFETY: `Dev` drops its fields before `keep` releases the device, and the pipelines
+            // and set layouts that use the samplers are destroyed before the `Dev` goes.
+            unsafe { self.dev.destroy_sampler(s, None) };
+        }
+    }
+}
 
 pub struct Dev {
     pub entry: Entry,
@@ -32,6 +70,8 @@ pub struct Dev {
     /// VK_KHR_present_id + VK_KHR_present_wait are enabled (umem's device): the presenter learns when each
     /// frame reached the display (`present::shown`, the display-interval trace).
     pub present_wait: bool,
+    /// The pipelines' static samplers (`layout::pooled_sampler`); declared before `keep` so they drop first.
+    pub sampler_pool: SamplerPool,
     /// The memory layer that owns the device (keeps it alive).
     pub keep: Option<std::sync::Arc<umem::Memory>>,
 }
@@ -155,7 +195,8 @@ impl Dev {
             let limits = props.limits;
             let m5 = has_m5.then(|| ash::khr::maintenance5::Device::new(&instance, &dev));
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
-            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, present_wait: false, mesh_queries: mesh.mesh_shader_queries == vk::TRUE, keep: None })
+            let sampler_pool = SamplerPool::new(dev.clone());
+            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, present_wait: false, mesh_queries: mesh.mesh_shader_queries == vk::TRUE, sampler_pool, keep: None })
         }
     }
 
@@ -187,7 +228,8 @@ impl Dev {
             instance.get_physical_device_properties2(phys, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut p13));
             crate::pipejob::HOST_MAX_LANES.store(p13.max_subgroup_size, std::sync::atomic::Ordering::Relaxed);
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
-            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, present_wait, mesh_queries: m.has_mesh_queries(), keep: Some(m) })
+            let sampler_pool = SamplerPool::new(dev.clone());
+            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, present_wait, mesh_queries: m.has_mesh_queries(), sampler_pool, keep: Some(m) })
         }
     }
 

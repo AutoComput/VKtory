@@ -114,15 +114,12 @@ fn one(d: &Dev, sets: [vk::DescriptorSetLayout; 2], a: &Args, hash: &str, tmp: &
     for (i, q) in shader::samplers(&meta).into_iter().enumerate().take(n) {
         descs[i] = Some(q);
     }
-    let (layout, set2, samplers) = vkback::layout::with_samplers(d, sets, &descs)?;
+    let (layout, set2) = vkback::layout::with_samplers(d, sets, &descs)?;
     let free = || {
         // SAFETY: the pipeline using them is destroyed (or was never made).
         unsafe {
             d.dev.destroy_pipeline_layout(layout, None);
             d.dev.destroy_descriptor_set_layout(set2, None);
-            for s in &samplers {
-                d.dev.destroy_sampler(*s, None);
-            }
         }
     };
     let job = Job { id: 0, n: 0, stages: vec![(vk::ShaderStageFlags::COMPUTE, Code::Words(words), waves)], layout, gfx: None };

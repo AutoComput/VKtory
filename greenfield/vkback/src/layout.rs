@@ -76,19 +76,63 @@ pub fn make(d: &Dev, heap_slots: u32) -> Result<Layout, String> {
 
 /// How many set-2 static samplers a pipeline's stages declare: the largest count any stage has,
 /// capped at the nine slots the shader interface has (`s0..s8`). A pipeline whose shaders declare
-/// none gets none, not the nine default samplers it used to get.
+/// none gets none.
 pub fn sampler_slots(counts: impl IntoIterator<Item = u32>) -> usize {
     counts.into_iter().max().unwrap_or(0).min(9) as usize
 }
 
+/// The identity of a sanitised sampler: every field `create_sampler` reads, so equal keys make
+/// equal `VkSampler`s and pipelines share one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SamplerKey {
+    filter: u32,
+    address: [u32; 3],
+    bias_bits: u32,
+    aniso: u32,
+    cmp: u32,
+    border_raw: i32,
+    custom_rgba: Option<[u32; 4]>,
+    min_lod_bits: u32,
+    max_lod_bits: u32,
+}
+
+impl SamplerKey {
+    fn new(q: &SamplerDesc, border: vk::BorderColor, custom: Option<[f32; 4]>) -> Self {
+        Self {
+            filter: q.filter,
+            address: q.address,
+            bias_bits: q.bias.to_bits(),
+            aniso: q.aniso.clamp(1, 16),
+            cmp: q.cmp.saturating_sub(1).min(7),
+            border_raw: border.as_raw(),
+            custom_rgba: custom.map(|c| c.map(f32::to_bits)),
+            min_lod_bits: q.min_lod.to_bits(),
+            max_lod_bits: q.max_lod.to_bits(),
+        }
+    }
+}
+
+/// A D3D12 sampler description (`None` = the default sampler) sanitised, with its border colour
+/// and key.
+fn canonical_sampler(d: &Dev, q: Option<&SamplerDesc>) -> (SamplerDesc, vk::BorderColor, Option<[f32; 4]>, SamplerKey) {
+    let dflt = SamplerDesc { filter: 0x15, address: [3, 3, 3], bias: 0.0, aniso: 1, cmp: 1, border: 0, border_rgba: None, min_lod: 0.0, max_lod: 1000.0 };
+    let q = viewdesc::sanitise_sampler(&q.copied().unwrap_or(dflt), d.limits.max_sampler_lod_bias);
+    let (border, custom) = match viewdesc::border_color(&q, d.custom_border) {
+        (_, Some(_)) if !viewdesc::custom_border_room() => (vk::BorderColor::FLOAT_TRANSPARENT_BLACK, None),
+        b => b,
+    };
+    let key = SamplerKey::new(&q, border, custom);
+    (q, border, custom, key)
+}
+
 /// The layout of one pipeline: sets 0 and 1 of [`make`] plus set 2 with its static samplers
-/// (`descs[i]` = s`i` as its shaders declare it, `None` = the default sampler). Returns the layout,
-/// set 2's layout and the samplers (the caller destroys all three with the pipeline).
-pub fn with_samplers(d: &Dev, sets: [vk::DescriptorSetLayout; 2], descs: &[Option<SamplerDesc>]) -> Result<(vk::PipelineLayout, vk::DescriptorSetLayout, Vec<vk::Sampler>), String> {
+/// (`descs[i]` = s`i` as its shaders declare it, `None` = the default sampler). The samplers come
+/// from `d.sampler_pool` and live until the device goes; the pipeline destroys only the two layouts.
+pub fn with_samplers(d: &Dev, sets: [vk::DescriptorSetLayout; 2], descs: &[Option<SamplerDesc>]) -> Result<(vk::PipelineLayout, vk::DescriptorSetLayout), String> {
     let e = |x: vk::Result| format!("vulkan: {x}");
     let mut samplers = vec![];
     for q in descs {
-        samplers.push(sampler(d, q.as_ref())?);
+        samplers.push(pooled_sampler(d, q.as_ref())?);
     }
     let b2: Vec<_> = (0..descs.len())
         .map(|i| vk::DescriptorSetLayoutBinding::default().binding(i as u32).descriptor_type(vk::DescriptorType::SAMPLER).stage_flags(vk::ShaderStageFlags::ALL).immutable_samplers(std::slice::from_ref(&samplers[i])))
@@ -101,14 +145,23 @@ pub fn with_samplers(d: &Dev, sets: [vk::DescriptorSetLayout; 2], descs: &[Optio
         let layouts = [sets[0], sets[1], l2];
         let push = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::ALL).offset(0).size(256)];
         let pl = d.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push), None).map_err(e)?;
-        Ok((pl, l2, samplers))
+        Ok((pl, l2))
     }
 }
 
-/// A D3D12 sampler (static description or heap sampler) as a Vulkan sampler.
+/// A static sampler from the device's pool: one `VkSampler` per distinct description, owned by `d`.
+fn pooled_sampler(d: &Dev, q: Option<&SamplerDesc>) -> Result<vk::Sampler, String> {
+    let (q, border, custom, key) = canonical_sampler(d, q);
+    d.sampler_pool.get_or_insert(key, || create_sampler(d, &q, border, custom))
+}
+
+/// A D3D12 sampler (static description or heap sampler) as a Vulkan sampler the caller owns.
 pub fn sampler(d: &Dev, q: Option<&SamplerDesc>) -> Result<vk::Sampler, String> {
-    let dflt = SamplerDesc { filter: 0x15, address: [3, 3, 3], bias: 0.0, aniso: 1, cmp: 1, border: 0, border_rgba: None, min_lod: 0.0, max_lod: 1000.0 };
-    let q = viewdesc::sanitise_sampler(&q.copied().unwrap_or(dflt), d.limits.max_sampler_lod_bias);
+    let (q, border, custom, _) = canonical_sampler(d, q);
+    create_sampler(d, &q, border, custom)
+}
+
+fn create_sampler(d: &Dev, q: &SamplerDesc, border: vk::BorderColor, custom: Option<[f32; 4]>) -> Result<vk::Sampler, String> {
     let lin = |b: bool| if b { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
     let addr = |a: u32| match a {
         1 => vk::SamplerAddressMode::REPEAT,
@@ -145,10 +198,6 @@ pub fn sampler(d: &Dev, q: Option<&SamplerDesc>) -> Result<vk::Sampler, String> 
         .compare_op(vk::CompareOp::from_raw(q.cmp.saturating_sub(1).min(7) as i32))
         .min_lod(q.min_lod)
         .max_lod(q.max_lod);
-    let (border, custom) = match viewdesc::border_color(&q, d.custom_border) {
-        (_, Some(_)) if !viewdesc::custom_border_room() => (vk::BorderColor::FLOAT_TRANSPARENT_BLACK, None),
-        b => b,
-    };
     ci = ci.border_color(border);
     let mut cbc = vk::SamplerCustomBorderColorCreateInfoEXT::default().custom_border_color(vk::ClearColorValue { float32: custom.unwrap_or_default() });
     if custom.is_some() {
@@ -165,7 +214,9 @@ pub fn sampler(d: &Dev, q: Option<&SamplerDesc>) -> Result<vk::Sampler, String> 
 
 #[cfg(test)]
 mod sampler_slot_tests {
-    use super::sampler_slots;
+    use super::{SamplerKey, sampler_slots};
+    use crate::shader::SamplerDesc;
+    use ash::vk;
 
     /// Every stage's count is considered (a vertex shader may declare fewer than the pixel
     /// shader), and the nine slots of the shader interface are the cap.
@@ -175,6 +226,20 @@ mod sampler_slot_tests {
         assert_eq!(sampler_slots([0]), 0);
         assert_eq!(sampler_slots([0, 2, 1]), 2);
         assert_eq!(sampler_slots([3, 12]), 9);
+    }
+
+    /// Equal descriptions share a key (and so a pooled `VkSampler`); any field that changes the
+    /// created sampler changes it.
+    #[test]
+    fn equal_descriptions_share_a_key() {
+        let a = SamplerDesc { filter: 0x15, address: [1, 1, 1], bias: 0.0, aniso: 1, cmp: 1, border: 0, border_rgba: None, min_lod: 0.0, max_lod: 1000.0 };
+        let b = SamplerDesc { filter: 0x00, address: [3, 3, 3], ..a };
+        let border = vk::BorderColor::FLOAT_TRANSPARENT_BLACK;
+        let keys: std::collections::HashSet<SamplerKey> = (0..5000).map(|i| SamplerKey::new(if i % 2 == 0 { &a } else { &b }, border, None)).collect();
+        assert_eq!(keys.len(), 2);
+        assert_ne!(SamplerKey::new(&a, border, None), SamplerKey::new(&a, vk::BorderColor::FLOAT_OPAQUE_WHITE, None));
+        assert_ne!(SamplerKey::new(&a, border, None), SamplerKey::new(&a, border, Some([1.0, 0.0, 0.0, 1.0])));
+        assert_ne!(SamplerKey::new(&a, border, None), SamplerKey::new(&SamplerDesc { max_lod: 3.0, ..a }, border, None));
     }
 }
 
