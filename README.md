@@ -19,17 +19,22 @@ repository holds no game files, shaders, captures, saves or data tables (see
 - **Not 30 fps yet.** The title targets 30 fps. On the reference system (RX 9070 XT) the reference scenes run at
   roughly 22-23 fps, with long stalls and hitches while the world streams in. See
   [docs/TASKS.md](docs/TASKS.md) for the current numbers.
-- **Not at console parity yet.** Lighting, ray tracing, LOD transitions and other effects still differ from the
-  console in places, some things are missing (e.g. headlights cast no light), and there are known visual bugs.
+- **Not at console parity yet.** The goal is parity with both versions of the title: the Series X version as on a
+  Series X and the Series S version as on a Series S. Lighting, ray tracing, LOD transitions and other effects still
+  differ from the console in places, some things are missing (e.g. headlights cast no light), and there are known visual bugs.
   The list of known issues is in docs/TASKS.md.
 - **No builds are published.** There are no releases, binaries or installers, and there won't be until it is
   ready. You build it yourself, and you need your own copy of the title.
 - **Expect crashes, black screens and breaking changes.** Interfaces, formats and scripts change without notice.
-- **Only one target system** (Linux + AMD RDNA4 with RADV, see [Target system](#target-system)). Other hardware
-  may not work at all.
+- **Linux and AMD RDNA2 or newer on RADV** (see [Supported hardware](#supported-hardware)). The RX 9070 XT is the reference
+  system everything is measured on. Other GPUs and operating systems may not work at all.
 
 If you want to help get it there, start with [CONTRIBUTING](#contributing) and
 [PHILOSOPHY.md](PHILOSOPHY.md). If you want to play the game, this is not for you yet.
+
+> **Found a bug?** Read **[How to report a bug](docs/bug-reports.md)** first: what to collect, a template to
+> copy, and what must stay out of issues (no screenshots or game content). It's written for players, not just
+> developers.
 
 ## How it works
 
@@ -78,22 +83,27 @@ prison cell both the GPU (~35 ms a frame, mostly ray-tracing and GI compute) and
 - Frame-time spikes while the world streams in; occasional multi-second stalls.
 - Car headlights cast no light.
 - After 30+ minutes, parts of the static world can turn black (reloading a save fixes it).
-- The player character's voice is silent in phone calls.
 - LOD cross-fades draw both levels.
 - No vsync yet: frame-time variation reaches the screen directly.
 - The first start after a translator change is slow while shaders are translated again.
 
 The full list of open work, with what is known and where to start: [docs/TASKS.md](docs/TASKS.md).
 
-## Target system
+## Supported hardware
 
-**Linux with an AMD RDNA4 GPU (RX 9070 XT) on RADV is the target.** Every design decision and every
-optimisation is made for this exact system, and that will not change.
+**Linux with an AMD RDNA2 or newer GPU on RADV is supported.** It should work on all of them: a bug on an
+RX 6800 is a bug, not "unsupported hardware". The **reference system** is an RX 9070 XT (RDNA4, 16 GB): every
+measurement in this repository is made there, and where a design choice has to favour one generation, it favours
+that one.
+
+**Cards with less memory (8 GB):** changes that make the title fit in less video memory are welcome (using less,
+giving unused memory back, smarter residency), because they help every card. Changes to the architecture made only
+to fit a smaller card are not: no separate low-memory design, no second code path that holds the bigger cards back.
 
 Fixes for NVIDIA or other GPUs, other drivers, or a Windows port are welcome **only if** they do not
-limit how far the code can be optimised for the target system and do not make the code worse or
+limit how far the code can be optimised for AMD on Linux and do not make the code worse or
 messier. Changes that add vendor branches through hot paths, lowest-common-denominator designs,
-abstraction layers for other platforms, or extra maintenance burden on the target path will not be
+abstraction layers for other platforms, or extra maintenance burden on the supported path will not be
 merged, however useful they are elsewhere. Work on other platforms happens in your own fork first (see
 [Contributing](#contributing)).
 
@@ -108,6 +118,9 @@ Requirements:
 - `glslc` (shaderc) for vkback's helper shaders.
 - git, cmake, ninja and a C++17 compiler for dxil-probe (built once).
 - Proton (Experimental or 10+).
+- A per-process memory-map limit well above 210,000 (`sysctl vm.max_map_count`). The title maps its memory in
+  ~150,000-210,000 pieces at world entry; 1,048,576, the default on most current distributions and on SteamOS, is
+  enough. An older default of 65,530 is below what a run uses (not tested what happens then: expect mapping failures).
 - Your own copy of the title, and the BCPack format tables (below).
 
 ```sh
@@ -132,6 +145,10 @@ be derived and are not ours to ship, so they are not in this repository. Point
 `VICTORY_BCPACK_TABLES` at a tables file you have (the layout is documented at `Tables::parse` in
 `crates/victory-formats/src/bcpack.rs`). Without it, BCPack reads fail loudly.
 
+Without the tables the failure is not only loud: BCPack-compressed textures (character skin/hair
+among them) sample black, and the title treats a failed streamed decode as fatal, so moving the
+camera into newly streamed content can end the run. Supplying a tables file fixes both.
+
 ## Running
 
 ```sh
@@ -150,23 +167,28 @@ switch (`VKB_*`, `UMEM_*`, `VICTORY_*`) is documented where it is read, and list
 [docs/TASKS.md](docs/TASKS.md) or anything else you want to work on, including NVIDIA, Intel or Windows
 support, and do it in your own fork. Once you have something that works and is measured, open a pull request
 and we talk about merging it. Issues are for bugs you can show and findings you measured, not for asking
-whether something would be accepted.
+whether something would be accepted. How to write a bug report: [docs/bug-reports.md](docs/bug-reports.md).
 
 **Expect slow answers.** This is a one-person project. Issues and pull requests can sit without a reply for
 days; that is not a rejection.
 
 **Keep the game out of issues, pull requests and comments.** No screenshots, videos, game files, shader dumps
-or captures, and no story, characters, places or other game content. Describe problems technically: the scene
-("the boat start", "the prison cell"), what renders wrong, frame times, logs with our own messages. Technical
-identifiers our tools print (shader hashes, pass and shader names) are fine. Posts that break this get edited or
-removed.
+or captures, no story or plot, and no character names. Plain descriptions of where you are and what looks wrong
+are fine and wanted: "the boat start", "the café cutscene", "a character's face is black", "the prison yard".
+Add what renders wrong, frame times and logs with our own messages. Technical identifiers our tools print
+(shader hashes, pass and shader names) are fine. Posts that break this get edited or removed.
 
 What keeps a fork mergeable:
 
 1. Read [docs/AGENTS.md](docs/AGENTS.md). It holds the codebase rules (for people and coding agents
    alike), each with the incident behind it, and the learnings index in
    [docs/learnings/](docs/learnings/README.md).
-2. **One topic per pull request.** Two unrelated fixes are two pull requests.
+2. **One topic per pull request.** Two unrelated fixes are two pull requests. Don't edit
+   `docs/TASKS.md`: name the item your change fixes, and the maintainers update the list. The pull
+   request template has the short checklist of the rules reviews most often had to fix.
+   **Keep one pull request per change, and leave "Allow edits by maintainers" on.** Reviews often push small
+   fixes to your branch. Don't close and re-open the pull request or force-push to rebase it: that drops those
+   commits. When main moves, the maintainers merge it into your branch; you don't need to rebase.
 3. **Performance claims need measurements:** the standard scene, before and after, interleaved runs
    (A B B A), frame-time statistics from the latency trace (`VKB_LAT`, read with
    `greenfield/tools/frec/frames.py`), and the machine you measured on. Changes that touch what is

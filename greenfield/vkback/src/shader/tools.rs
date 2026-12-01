@@ -61,10 +61,10 @@ impl Mem {
                 }
             }
             Write::Container { stage, hash, code } => {
-                if let Some(slot) = lk(&self.containers).get_mut(&format!("{stage}-{hash}")) {
-                    if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, code)) {
-                        *slot = None;
-                    }
+                if let Some(slot) = lk(&self.containers).get_mut(&format!("{stage}-{hash}"))
+                    && slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, code))
+                {
+                    *slot = None;
                 }
             }
             _ => {}
@@ -101,7 +101,7 @@ impl Mem {
 /// Where console shader containers come from.
 #[derive(Clone)]
 pub enum Containers {
-    /// Files `<stage>-<hash>.bin` in a folder: a frame capture's shaders (vk-replay), tests.
+    /// Files `<stage>-<hash>.bin` in a folder: tests.
     Dir(PathBuf),
     /// The shader store's database (`None`: a run without a store), and `Mem` for those the title
     /// created in this run that are not written yet.
@@ -159,7 +159,7 @@ struct Made {
 /// `spirv_words`' check on a row without reading its SPIR-V: the length
 /// (`shaderdb::Interface` says why no more). The words are checked by whoever reads them.
 fn looks_whole(len: u64) -> Result<(), String> {
-    if len < 20 || len % 4 != 0 {
+    if len < 20 || !len.is_multiple_of(4) {
         return Err(format!("SPIR-V of {len} bytes (cut?)"));
     }
     Ok(())
@@ -321,7 +321,7 @@ impl Tools {
     }
 
     /// A database row as an interface. `Err`: it is not what `make` writes.
-    fn from_row(&self, stage: &str, hash: &str, row: &shaderdb::Interface) -> Result<Translated, String> {
+    fn row_translated(&self, stage: &str, hash: &str, row: &shaderdb::Interface) -> Result<Translated, String> {
         looks_whole(row.spirv_len)?;
         let mut t = parse(stage, &row.meta)?;
         if has_inputs(stage) && t.inputs.is_none() {
@@ -350,7 +350,7 @@ impl Tools {
         }
         let mut unusable = None;
         match shaderdb::with(&self.db, Kind::Translations, |d| d.interface(hash, push_base_of(stage))) {
-            Ok(Some(row)) => match self.from_row(stage, hash, &row) {
+            Ok(Some(row)) => match self.row_translated(stage, hash, &row) {
                 Ok(t) => {
                     self.mem.looked_up.fetch_add(1, Relaxed);
                     return Ok(self.keep(stem(stage, hash), t));
@@ -430,7 +430,7 @@ impl Tools {
     /// the warm step (`prepare`).
     pub fn usable(&self, stage: &str, hash: &str) -> bool {
         match shaderdb::with(&self.db, Kind::Translations, |d| d.interface(hash, push_base_of(stage))) {
-            Ok(Some(row)) => match self.from_row(stage, hash, &row) {
+            Ok(Some(row)) => match self.row_translated(stage, hash, &row) {
                 Ok(_) => true,
                 Err(why) => {
                     self.forget(stage, hash, &why);
@@ -459,10 +459,10 @@ impl Tools {
         std::fs::create_dir_all(&tin).unwrap();
         let mut stage_of: FxMap<&str, &str> = FxMap::default();
         for (stage, hash) in &todo {
-            if let Ok(c) = self.container(stage, hash) {
-                if std::fs::write(tin.join(format!("{stage}-{hash}.bin")), &*c).is_ok() {
-                    stage_of.insert(hash, stage);
-                }
+            if let Ok(c) = self.container(stage, hash)
+                && std::fs::write(tin.join(format!("{stage}-{hash}.bin")), &*c).is_ok()
+            {
+                stage_of.insert(hash, stage);
             }
         }
         let _ = output(Command::new(&self.translate_dir).arg(&tin).arg(&tout));

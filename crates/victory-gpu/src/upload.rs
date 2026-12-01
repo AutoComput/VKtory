@@ -45,8 +45,8 @@ static NOT_ON_THE_CARD: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// (the structure builder's header-init records and per-dispatch tables: every runtime
 /// bottom-level structure stayed without a header, wave-scan 2026-11-28).
 fn onto_the_card(at: usize, len: usize) {
-    // vkback exists in diagnostics builds only (`crate::vklive`).
-    if !cfg!(feature = "diagnostics") {
+    // vkback runs on the Windows side's other half (`crate::vklive`); native builds have none.
+    if !cfg!(windows) {
         return;
     }
     let done = GPU_MEMORY.get().is_some_and(|commit| commit(at, len));
@@ -57,14 +57,12 @@ fn onto_the_card(at: usize, len: usize) {
 }
 
 /// vkback: the blocks of lists that were reset, until the card has run their submissions.
-#[cfg(feature = "diagnostics")]
 static WAITING: Mutex<crate::upload_wait::Waiting<Upload>> = Mutex::new(crate::upload_wait::Waiting::new());
 
 /// vkback: the blocks of a reset list that `queue` ran. They are given back once the card has
 /// reached the first signal recorded on that queue after this call ([`signalled`], [`reached`]):
 /// vkback runs a queue's work in the order it was given (greenfield/vkback live.rs `held`), so that
 /// signal lies behind every submission of the list.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn retire(queue: usize, blocks: Vec<Upload>) {
     if blocks.is_empty() {
         return;
@@ -73,13 +71,11 @@ pub(crate) fn retire(queue: usize, blocks: Vec<Upload>) {
 }
 
 /// vkback: a queue signal was recorded.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn signalled(queue: usize, fence: usize, value: u64) {
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).signalled(queue, fence, value);
 }
 
 /// vkback: the card has reached a queue signal. The blocks behind it are free again.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn reached(fence: usize, value: u64) {
     let free = WAITING.lock().unwrap_or_else(|e| e.into_inner()).reached(fence, value);
     drop(free);

@@ -141,7 +141,7 @@ pub(super) fn texel(fmt: vk::Format) -> u64 {
     match fmt {
         vk::Format::R32G32B32A32_SFLOAT | vk::Format::R32G32B32A32_UINT => 16,
         vk::Format::R16G16B16A16_SFLOAT | vk::Format::R16G16B16A16_UNORM | vk::Format::R16G16B16A16_UINT => 8,
-        vk::Format::R8_UNORM | vk::Format::R8_UINT => 1,
+        vk::Format::R8_UNORM | vk::Format::A8_UNORM_KHR | vk::Format::R8_UINT => 1,
         vk::Format::R16_SFLOAT | vk::Format::R16_UNORM | vk::Format::R8G8_UNORM => 2,
         _ => 4,
     }
@@ -211,7 +211,7 @@ pub(super) fn take_req() -> (u32, bool) {
 /// A frame of an open request found no free buffer: counted, said for the first of each request.
 pub(super) fn late(log: &mut dyn FnMut(&str)) {
     let n = LATE.fetch_add(1, Relaxed) + 1;
-    if n == 1 || n % 8 == 0 {
+    if n == 1 || n.is_multiple_of(8) {
         log(&format!("vkback shot: ERROR a requested frame found no free readback buffer and was not shot (the burst goes on at the next frame shown, so it is not in a row there; {n} so far)"));
     }
 }

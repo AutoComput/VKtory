@@ -186,14 +186,6 @@ pub struct Layout {
     xor: Option<victory_formats::xor::RenderXor>,
 }
 
-/// Whether XOR textures get addresses (`VKB_XOR_DETILE`, default on; `=0` = before tex-xor: every
-/// XOR mode unaddressable). Owner tex-xor (2026-11-27). Remove once a verify run shows the
-/// `SW_64KB_R_X` textures that fill from title memory are right (or that none do).
-pub fn xor_detile() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VKB_XOR_DETILE").map_or(true, |v| v != "0"))
-}
-
 /// Not proven: vkback assumes a Series X. The PE side picks the console (victory-gpu
 /// `console::current`), and the Series S tables differ; plumb it through when vkback runs a
 /// Series S.
@@ -520,7 +512,7 @@ impl Layout {
         // 2D layer, one mip, one sample, uncompressed. The equation's own size must be this
         // layout's, or the two disagree on the block shape (rule 3: refuse, not guess).
         let size = slice_size * u64::from(slices);
-        let xor = (d.swizzle == Swizzle::SW_64KB_R_X && d.dimension == Dimension::Tex2d && d.depth == 1 && d.mips == 1 && d.samples == 1 && d.block == 1 && xor_detile())
+        let xor = (d.swizzle == Swizzle::SW_64KB_R_X && d.dimension == Dimension::Tex2d && d.depth == 1 && d.mips == 1 && d.samples == 1 && d.block == 1)
             .then(|| victory_formats::xor::RenderXor::new(SERIES_S, d.element_bytes, d.width, d.height))
             .flatten()
             .filter(|x| x.size() == size && [x.block[0], x.block[1]] == [block[0], block[1]] && mips.first().is_some_and(|m| m.pitch == x.pitch && m.offset == 0));

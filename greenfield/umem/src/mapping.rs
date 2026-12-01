@@ -237,7 +237,7 @@ impl Memory {
     pub fn view(&self, block: &Block, offset: u64, len: u64, at: usize) -> Result<()> {
         let _send = self.send_after(); // binds this prepared go out after the lock (binds.rs `send`)
         Self::check_range(at, len)?;
-        if offset % PAGE != 0 || offset.checked_add(len).map_or(true, |e| e > block.len) {
+        if !offset.is_multiple_of(PAGE) || offset.checked_add(len).is_none_or(|e| e > block.len) {
             return Err(Error::Invalid("view outside block / unaligned offset"));
         }
         let st = self.lock_state();
@@ -376,7 +376,7 @@ impl Memory {
     /// `chunk_size` buffer objects (e.g. 2-64 MiB) the first time a view
     /// shows them. Nothing is allocated here.
     pub fn create_pool(&self, kind: Kind, size: u64, chunk_size: u64) -> Result<Pool> {
-        if size == 0 || chunk_size == 0 || chunk_size % PAGE != 0 || chunk_size > self.max_bo || size % chunk_size != 0 {
+        if size == 0 || chunk_size == 0 || !chunk_size.is_multiple_of(PAGE) || chunk_size > self.max_bo || !size.is_multiple_of(chunk_size) {
             return Err(Error::Invalid("pool size must be a multiple of a 4 KiB-aligned chunk size <= max_bo"));
         }
         let mut st = self.lock_state();
@@ -430,7 +430,7 @@ impl Memory {
             let held = crate::span!("held pool_view");
             let Some(p) = st.pools.get(&pool.0) else { break Err(Error::UnknownBlock) };
             let (size, cs, block, kind) = (p.size, p.chunk_size, p.block, want.unwrap_or(p.kind));
-            if offset % PAGE != 0 || offset.checked_add(len).map_or(true, |e| e > size) {
+            if !offset.is_multiple_of(PAGE) || offset.checked_add(len).is_none_or(|e| e > size) {
                 break Err(Error::Invalid("pool view outside pool / unaligned offset"));
             }
             let (first, last) = ((offset / cs) as usize, ((offset + len - 1) / cs) as usize);
@@ -482,6 +482,11 @@ impl Memory {
 
     /// Makes the pool chunks `missing` (indices) of `size` bytes in `kind`, without the state lock:
     /// a VRAM pool spills to GTT write-combined when VRAM is full. On failure the ones made are freed.
+    /// # Safety
+    ///
+    /// The caller must reserve the indices in `missing` and keep the state lock discipline of
+    /// `Memory` (`can_grow` counts chunks entered by this call via `held`). Each returned raw chunk
+    /// must later be entered or freed with `free_raw_chunk`.
     unsafe fn make_pool_chunks(&self, missing: &[usize], kind: Kind, size: u64) -> Result<Vec<(usize, crate::RawChunk, Kind)>> {
         let mut made = Vec::with_capacity(missing.len());
         for &idx in missing {
@@ -491,7 +496,8 @@ impl Memory {
             // the other test, counts the memory at once.)
             let pending = made.iter().filter(|m: &&(usize, crate::RawChunk, Kind)| m.2 == kind).count() as u64 * size;
             let got = if self.can_grow(kind, size + pending) {
-                self.make_chunk(kind, size).map(|r| (r, kind))
+                // SAFETY: the index was reserved and the growth check above passed for this chunk.
+                unsafe { self.make_chunk(kind, size) }.map(|r| (r, kind))
             } else {
                 Err(Error::OutOfMemory(kind))
             };
@@ -499,7 +505,8 @@ impl Memory {
                 Err(Error::OutOfMemory(_)) if kind == Kind::Vram && self.has_kind(Kind::GttWriteCombined) => {
                     self.log(&format!("VRAM full ({} MiB held), spilling pool chunk {idx} ({} MiB) to GTT write-combined",
                         self.held[0].load(Relaxed) >> 20, size >> 20));
-                    self.make_chunk(Kind::GttWriteCombined, size).map(|r| (r, Kind::GttWriteCombined))
+                    // SAFETY: the same reserved index, now priced against the GTT-WC budget.
+                    unsafe { self.make_chunk(Kind::GttWriteCombined, size) }.map(|r| (r, Kind::GttWriteCombined))
                 }
                 other => other,
             };
@@ -507,7 +514,8 @@ impl Memory {
                 Ok((raw, k)) => made.push((idx, raw, k)),
                 Err(e) => {
                     for (_, raw, _) in made {
-                        self.free_raw_chunk(raw);
+                        // SAFETY: `raw` was made by `make_chunk` above and is not in flight yet.
+                        unsafe { self.free_raw_chunk(raw) };
                     }
                     return Err(e);
                 }
@@ -530,7 +538,7 @@ impl Memory {
         let _send = self.send_after(); // binds this prepared go out after the lock (binds.rs `send`)
         let st = self.lock_state();
         let cs = st.pools.get(&pool.0).ok_or(Error::UnknownBlock)?.chunk_size;
-        let (first, last) = ((offset + cs - 1) / cs, (offset + len) / cs);
+        let (first, last) = (offset.div_ceil(cs), (offset + len) / cs);
         let backed = |st: &State| -> Vec<u32> {
             st.pools.get(&pool.0).map_or(vec![], |p| (first..last).filter_map(|i| p.backing.get(i as usize).copied().flatten().map(|b| b.0)).collect())
         };

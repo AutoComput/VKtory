@@ -204,7 +204,7 @@ impl ObjectTable {
                 let stride = crate::rd::u32_at(d, 0);
                 let n = crate::rd::u32_at(d, 4) as usize;
                 let a = args.unwrap_or(&[]);
-                let each = if n == 0 { 16 } else { a.len() / n };
+                let each = a.len().checked_div(n).unwrap_or(16);
                 let types = (0..n).map(|i| crate::rd::u32_at(a, i * each.max(4))).collect();
                 Kind::Signature { stride, args: types, root: *root }
             }

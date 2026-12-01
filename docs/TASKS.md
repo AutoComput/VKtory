@@ -16,6 +16,9 @@ Ground rules that apply to every item:
   logged error (see "Loud-fail counters" below). No silent fallbacks.
 - **A bug item names the commit it was seen on** (`Seen on:`). Before working on it, retest on current main:
   a later fix may already have removed it.
+- **Regressions first.** When picking the next item, one marked **Regression** (worked on an earlier commit, broken
+  or slower now) comes before the older ones (AGENTS.md rule 37). The change that caused it is not reverted for
+  that when it was correct; the regression is fixed forward.
 
 ---
 
@@ -54,7 +57,6 @@ Known visible issues:
 - Car headlights show their glare but cast no light on the road (street lamps do).
 - In long sessions (30+ minutes of mixed play) parts of the static world slowly turn black and stay black; a reload
   from a save made at that spot looks fine.
-- The player character's voice is silent during in-game phone calls; the other voices and sounds play.
 - LOD cross-fades draw both levels at every pixel (the title's per-pixel sample mask is ignored), so fades can
   look doubled or z-fight.
 - Streaming dips and hitches while the world streams in, and seconds-long stalls now and then.
@@ -106,6 +108,12 @@ to translate or compile new shaders are exempt and reported separately.
   bind only on the GPU, with no host mapping (host mmap calls per boat run 650k -> 296k, mapping work 22.5 -> 15.8 s).
   What is left is the GPU side: `vkQueueBindSparse` takes ~37 s summed over ~97k flushes (~0.38 ms each). Fewer,
   larger merged bind flushes are the next lever.
+  **The 1% lows are these waits (Seen on: b129dd461 and the in-place fix 363e704d6, RX 9070 XT, boat start, 300 world
+  s each):** the renderer was blocked on a deferred remap at presents for 12.4 s (main, longest 334 ms) and 10.5 s
+  (fix, longest 217 ms); 8,452 and 8,960 remaps released, 7.8 and 7.1 ms each from release to done, longest 355 and
+  534 ms (vk.log "deferred remaps released"). Shader compilation is not a cause there: the pipeline warm-up makes the
+  whole store in ~2-3 s and the runs show 8 pipeline stalls in all. So the frame-time spikes come from remaps, and this
+  task plus "Remap release behind the submission thread" are what removes them.
 - **Start:** `greenfield/umem/src/` (binds, views), `crates/victory-hle/src/modules/xmem.rs`;
   `docs/learnings/boat30.md`, `docs/learnings/stream-spikes.md`.
 
@@ -121,6 +129,13 @@ to translate or compile new shaders are exempt and reported separately.
 - **Known:** per present ~129k slot reads, ~84k slot-cache hits, ~33k writes, and ~11.5k slots that are "not a
   view", resolved again every frame because only resolved slots are cached. No single hot spot: `slot_reads`,
   slot cache `holds`, malloc, `decode_call`, umem lookups and `ViewTable::resolve` each take 3-7 %.
+  **PR #116 (merged):** resolving borrows the table (`ViewTable::resolve_ref`, no `View` clones or `Vec`s), one
+  cache lookup per slot (`Paged::slot_mut`), and the resource description parsed once: `slot_reads at Execute`
+  8.64 -> 7.91 ms a frame and renderer CPU -1.2 ms a frame (A/B/B/A, RX 9070 XT). The "not a view" re-resolves
+  are still open. **Streaming (Seen on: presentwait b1, boat start 300 s):** index slots at Execute 6.4 s and slot
+  reads in lists 1.7 s of the frames over 50 ms. **Fix shape:** keep every slot's resolution, "not a view" included,
+  until the title writes the slot (the heap sync and slot writes already say which slots changed), so an unchanged
+  slot costs a lookup, not a resolve; same cache for the slot reads in lists.
 - **Start:** `greenfield/vkback/src/live/slots.rs`, `greenfield/vkback/src/slotcache.rs`,
   `greenfield/vkback/src/slotwrite.rs`; `docs/learnings/prison30.md`, `docs/learnings/cpu-perf-1.md`.
 
@@ -136,7 +151,9 @@ to translate or compile new shaders are exempt and reported separately.
   the limit (frame 43-45 ms vs GPU ~35 and renderer ~33 ms).
 - **Known:** the title sends a frame within ~20 ms, the renderer then works without a gap, and the GPU starts late
   (GPU idle 7.9 ms a present: recording 2.7, handed over 1.7, not begun 2.8). The heap sync on the title's
-  submitting thread is down to ~12 ms a frame; sending early sync rounds as they are found is still open.
+  submitting thread: #127 (one pass, block stripes, one `SLOTS` event before Execute) took `sync_heaps` from
+  ~11.0 to ~5.6 ms a frame (`making` 6.9 -> ~0.8 ms) and the boat start from 25.4 to 27.9 fps, time over 33.3 ms
+  -46 % (A/B/B/A, RX 9070 XT). Sending early sync rounds as they are found is still open.
 - **Start:** `crates/victory-gpu/src/descriptor/sync.rs`, `crates/victory-gpu/src/vklive.rs`,
   `greenfield/vkback/src/frec.rs`; `docs/learnings/cpu-perf-1.md`, `docs/learnings/prison30.md`.
 
@@ -144,9 +161,29 @@ to translate or compile new shaders are exempt and reported separately.
 - **Goal:** bound texture refills so a faster title does not mean more refill work.
 - **Known:** refill "fill prepare" took 75-84 ms in burst frames of the boat run and ~10 s over all slow frames;
   ~150 textures and 10-13 MB are refilled a present in the prison cell. Refills grew 3-10x whenever the title
-  delivered frames faster.
+  delivered frames faster. Part of the 11.0 s "texture fill prepare" in the boat start's frames over 50 ms
+  (presentwait b1) is refills; see also "Texture fills on the GPU".
 - **Start:** `greenfield/vkback/src/fill.rs`, `greenfield/vkback/src/refresh.rs`,
   `greenfield/vkback/src/texwatch.rs`; `docs/learnings/cpu-perf-1.md` ("The refill loop").
+
+### Texture fills on the GPU
+- **Goal:** filling a texture from title memory costs the renderer thread no more than recording a dispatch.
+- **Known (Seen on: presentwait b1, d7e770388, RX 9070 XT, boat start 300 s):** in frames over 50 ms, "texture fill
+  prepare" took 11.0 s of the renderer's 46.7 s busy time, the largest single item of the streaming stutter. Today
+  the renderer thread prepares each fill on the CPU (detile, byte runs, staging) before the GPU copies it.
+- **Idea:** the title's pages are GPU-visible through umem, so a compute shader can detile straight from title
+  memory into the image; the CPU only records it. Builds on the console layouts in `frame::texture` (`tiling`); see
+  also "Tiled textures without a copy" (no image at all) and "Texture refill loop" (fewer fills).
+- **Start:** `greenfield/vkback/src/fill.rs`, `greenfield/frame/src/texture.rs`, `tools/frec/frames.py` (fill labels).
+
+### Placed image creation in the streaming phase
+- **Goal:** creating the title's placed textures during streaming costs the renderer thread no frame time.
+- **Known (Seen on: presentwait b1, boat start 300 s):** placed image creation and `refresh_dirty` are among the top
+  labels of the frames over 50 ms. Earlier work (image-create, 74614e012) cut the cost per image to ~48 us and
+  creation per 45 s stream-in by 62 %; 700-1,250 new images can still come in one Execute.
+- **Idea:** reuse images of the same description and size instead of creating new ones; create the rest on a
+  helper thread ahead of the Execute that needs them (the slot stays as it is meanwhile, counted).
+- **Start:** `greenfield/vkback/src/imgmake.rs`, `arena.rs`, `slotwrite.rs`; `docs/learnings/stream-spikes.md`.
 
 ### GPU time: ray tracing and GI compute
 - **Goal:** GPU time per present well under 33 ms (prison cell now ~35 ms, boat ~30 ms).
@@ -155,9 +192,15 @@ to translate or compile new shaders are exempt and reported separately.
   ray binning 1.7, screen-probe trace 1.2, gathers 0.7-0.9 each. Translation cost is the main suspect: the BVH
   builder and VBuffer walkers run 3-7x the console's instruction count (waterfall loops on by-address loads), and
   large RT programs spill 120-160 registers. An earlier experiment removed most builder loops with no GPU-time
-  change, so measure each step on the card. An RGP capture of a full frame (overlap, occupancy) is still missing:
-  it failed with `failed to set new pstate. (-16)` while the process had a second Vulkan device (the D3D12 host path,
-  since removed); retry on stock RADV, and if the error stays, issue #9 has a RADV patch that lets the capture run.
+  change, so measure each step on the card. RGP works on stock RADV now that the process has one Vulkan device
+  (issue #35: RX 6800, Mesa 26.3.1, `MESA_VK_TRACE=rgp` + `MESA_VK_TRACE_TRIGGER`, per-instruction timing; how in
+  `docs/learnings/gpu-time.md`); a full-frame capture on the reference card is still to take.
+  Issue #35 (RDNA2 thread trace of the top walker, f22a76fc, hardware node test on): once the node test's ALU work is
+  gone the walker waits on memory (s_waitcnt 68 % of its time), ~37 % on two dependent loads of instance-node data
+  after the node test; direct addressing for those loads gained nothing (-0.07 ms). Seen on: 3a0b738 + patches.
+  Issue #43 (reference card, Series S mode against Series X): the walker dispatches take about the same time at a
+  quarter of the pixels, so their cost is per-wave latency, not the number of waves; resolution is no lever on this
+  path. Seen on: 1da3463 (a contributor build with open PRs, not main).
   #9 also reports many tiny latency-bound compute dispatches (400-660 us each) on a 9070.
 - **Start:** `crates/victory-shader/src/emit/lower.rs`, `greenfield/tools/xlcost/` (ranking tool),
   `greenfield/tools/gpuprof/`; `docs/learnings/gpu-time.md`, `docs/learnings/xlcost.md`, `docs/learnings/prison30.md`.
@@ -174,6 +217,13 @@ to translate or compile new shaders are exempt and reported separately.
   exactly (xmem runs it on a 9070 XT). Steps: (1) local experiment only: our translator against a Mesa with a
   minimal patch, ray-tracing passes timed against the software test on the card; (2) only if the win is large,
   write the extension cleanly (spec text, tests) and propose it upstream; players never need a patched Mesa.
+  Step 1 on RDNA2 (issue #35, RX 6800, minimal Mesa and dxil-spirv patches): the execute holding the RT walkers
+  14.8 -> 13.1-13.2 ms (-11 %, ~4-5 % of the GPU frame), no faults in 19 runs. Next: step 1 on the reference card
+  (RDNA4) before step 2 is decided; it also answers whether RDNA4 runs the console's node format exactly.
+  Seen on: 3a0b738 + patches. Same issue: two code-generation changes (ACO minimum waves for one walker,
+  `ACO_DEBUG=nosched-ilp`) each hung the GPU on that build (a UTCL2 read fault past the title window, then a ring
+  reset), which suggests a translated program reads a value the console leaves undefined, so its result depends on
+  register allocation; not located.
 - **Start:** `crates/victory-shader/src/emit/intersect.rs`, `crates/victory-shader/src/bvh.rs`, Mesa
   `src/compiler/spirv/vtn_amd.c`, `src/amd/compiler/` (bvh64_intersect_ray_amd); xmem `patches/mesa.patch`.
 
@@ -190,12 +240,29 @@ to translate or compile new shaders are exempt and reported separately.
   first CPU access. +16-21 % at 1080p/1440p (34.9 -> 42.2 fps), about 3 ms a frame per GB moved, nothing at 4K (no VRAM
   left). Free VRAM is the limit: in the open world ~1.4 GB fit (+5-9 %), with tens of thousands of pages a minute going
   back because DirectStorage rewrites them. The untouched pages are scattered (no 64 MB block without a CPU-touched
-  page), so the replica works per 64 KiB page. Open there: in ~4 % of returns the RAM page had changed before their
-  own write. The image arena keeps 1.7-2.2 GB free inside its blocks (largest free range 138-256 MB), and
-  texture copies duplicate ~1.8 GB of title bytes.
+  page), so the replica works per 64 KiB page. The ~4 % of returns whose RAM page had changed before their own write
+  were most likely a race in their write hooks (they did not lock the page during the copy), not verified; they have
+  since moved the idea into their residency as real moves (smaller gain than the copy). The image arena keeps
+  1.7-2.2 GB free inside its blocks (largest free range 138-256 MB), and texture copies duplicate ~1.8 GB of title
+  bytes. Giving that slack back: only whole emptied blocks free card memory (a half-empty block gives back nothing),
+  so it needs compaction out of the sparsest blocks (issue #17, from a D3D12 fork's measurements).
 - **Start:** `greenfield/umem/src/lib.rs`, `crates/victory-hle/src/modules/umem.rs` (`TITLE_VRAM_MAX`),
   `greenfield/vkback/src/arena.rs`, `greenfield/vkback/src/residency.rs`; `docs/learnings/memory-placement.md`,
   `docs/learnings/prison30.md`, `docs/learnings/vram-3.md`.
+
+### Tiled textures without a copy (idea, to measure first)
+- **Goal:** find out whether sampling the console's tiled textures where they lie (the detile done in the
+  translated shader at each read) beats keeping a converted copy, and drop the copy if it does.
+- **Known (Seen on: 63a18bf, RX 9070 XT, boat start):** umem lets the GPU read buffers where the game wrote them, but
+  a tiled texture (85,681 swizzled and 684 XOR against 24,038 linear in one boat run) cannot be sampled in place:
+  the card's own tiling differs and Vulkan cannot select the console's. vkback detiles each into a Vulkan image
+  (2.6 GB of copies in that run) and keeps it current through the texture watch (1,045,250 writes reported, 632,107
+  textures marked) and the texture refresh. Reading the console layout in the shader would remove the copy, the
+  watch and the refresh, at the cost of slower sampling (no hardware filtering across tiles, address math per read).
+  Not measured; no evidence yet that it pays.
+- **Start:** `greenfield/frame/src/tiling.rs` (the layouts), `greenfield/vkback/src/fill.rs` (GPU detile), the
+  texture watch (`watch.rs`); a first step is a cost model: texture-refresh GPU ms and watch CPU ms against an
+  estimate of per-sample cost on one heavy pass.
 
 ### Seconds-long title stalls
 - **Goal:** find what the title waits for when it delivers no frame for 0.3-2.6 s.
@@ -251,13 +318,50 @@ to translate or compile new shaders are exempt and reported separately.
   without a render target) may have fixed it, so retest on current main first.
 - **Start:** `docs/learnings/running-the-game.md` (captures), `greenfield/vkback/src/pixprobe.rs`.
 
+### 8 GB cards: textures refused and refill thrash
+- **Goal:** the title stays playable on 8 GB cards: what does not fit is evicted or placed elsewhere, never left empty
+  (README "Supported hardware": changes that fit less memory are welcome, no separate low-memory design).
+- **Known (issue #103, Seen on: f6ce4d0):** RX 6650 XT (RDNA2, 8 GB), Mesa 26.1.6, 3840x1600, Series X version.
+  Character faces render black and interiors (the prison cell) almost black; an outdoor cutscene renders right.
+  One 2-minute stats window: `texture refused (VRAM budget)` 110,651 (+2,415 that window), `texture title memory
+  partly unmapped` 99,582, `texture refill put off: none of its memory is mapped` 93,384. Over the run the
+  refreshed-texture total climbs to ~30 GB while fps falls from 30 to 5-7 (recording 15-88 ms a frame), and
+  slots retried after a refusal reach 55k: textures are refused, refilled and refused again. Refused textures stay
+  empty (black), which fits the faces and rooms. The same mechanism is a suspect for "Black world after long
+  sessions" (whose Known already says to force it with a smaller VRAM budget): an 8 GB card may be its fastest repro.
+  **Second card (issue #106, Seen on: f104060):** RX 7600 XT (RDNA3, 8 GB), Ryzen 5 9600X, 1080p window, Series X:
+  the world at 2-3 fps, 280-350 ms a frame recording and submitting lists (reference: ~33 ms) and 340-380 ms on the
+  GPU at ~7,000 draws; the same refill counters (`refill put off: none of its memory is mapped` +50,851 a window,
+  `partly unmapped` +52,255); blocky wrong-texture tiles, characters flashing white or black. At the first 3D frames
+  the arena holds ~4.2 GB of images, 4.0 GB of them GPU-written: the same as on the reference card (prison30.md:
+  ~4.0 GB, 1,189 images; the title's targets at its own resolution, not the window's), so not a leak, but half of
+  an 8 GB card before any texture. Not known yet: whether the 300 ms of recording is waiting for memory (image
+  memory or arena blocks waited for) or work.
+  #111 (the GTT line no longer counts free arena-block bytes as used): **Rechecked on: 1325b2f (#103, RX 6650 XT):
+  much better**, "a bit more than 50 %" of the cell's textures visible; `texture refused (VRAM budget)` stops
+  growing (quiet in the window, 56,567 total). Still growing: `refill put off: none of its memory is mapped`
+  (+2,047 a window) and `title memory partly unmapped` (+2,155): textures whose title memory the title streamed out,
+  kept at their last fill or zero. That is the next part for 8 GB. #106 not rechecked yet.
+  **Rechecked on: d1d6f39 (#103, RX 6650 XT, 150 s in):** refusals still quiet (48,210 total); `refill put off`
+  +3,644 and `partly unmapped` +3,855 a window. VRAM 9,801/8,176 MB, GTT 12,414/13,674 MB (use/budget). The renderer
+  waited 7.0 s of the 150 s at presents for deferred remaps (2,491 released, 17.9 ms each, longest 220 ms), and
+  umem's mapping locks took 290 ms a 1.2 s window across threads (`umem/src/mapping.rs:261` 167 ms). The player saw
+  fps drop from ~7 to ~5. That is a single look, inside the 4.2-7.5 fps spread of the 1325b2f run's own windows, so
+  not shown to be a regression yet. #110 (one xmem view per page, more mappings) is the change in between to A/B.
+- **Start:** `greenfield/vkback/src/slotwrite.rs` ("texture refused (VRAM budget)"), `greenfield/vkback/src/residency.rs`,
+  `greenfield/vkback/src/arena.rs`; "Memory placement: VRAM vs GTT" above.
+
 ### Black world after long sessions
 - **Goal:** the static world stays lit over hours of play.
 - **Known:** the black areas grow over ~30 minutes of mixed play (cutscenes, day/night, location changes) and
   vanish after a reload, so it is state that goes bad, not a translation bug. Image arena size stays flat (no
   leak), but fragmentation grows (free space inside blocks 0.8 -> 2.0 GB). Suspects: texture lifetime bookkeeping
   (about 11 maps per texture, four different let-go sequences), GI/irradiance cache state, remaps. Try to force it
-  early with a smaller VRAM budget.
+  early with a smaller VRAM budget (an 8 GB card shows black faces and rooms within minutes: "8 GB cards" above).
+  **One cause fixed (#111):** the GTT line counted the free bytes inside GTT arena blocks as used; blocks are never
+  freed, so once a new GTT block pushed usage past the line it stayed past, and every texture after that was refused
+  (black) for the rest of the session. One player run before: 0 -> 1.4 million refusals; four runs after: none
+  (`docs/learnings/tex-letgo.md`). Not shown to be the whole cause: next, a 30+ minute run on main after 1325b2f.
 - **Start:** `greenfield/vkback/src/residency.rs`, `greenfield/vkback/src/srclife.rs`,
   `greenfield/vkback/src/placed.rs`; `docs/learnings/memory-timeline.md`, `docs/learnings/tex-letgo.md`.
 
@@ -269,6 +373,18 @@ to translate or compile new shaders are exempt and reported separately.
   the likely route (early depth then needs care).
 - **Start:** `crates/victory-gpu/src/list.rs` (ignored method), `greenfield/vkback/src/pipestate.rs`,
   `crates/victory-shader/src/emit/`.
+
+### The Series S version at parity
+- **Goal:** the title's Series S version (`--console series-s`) runs as on a real Series S, as the Series X version
+  runs as on a Series X (AGENTS.md "Goal", maintainer 2026-12-01).
+- **Known:** the launcher passes `--console series-s` through to the title (victory-hle `xgame.rs`), but
+  `tools/play.sh` selects it with `VKTORY_CONSOLE=series-s` since PR #74 (the run folder's `console.txt` says
+  which version ran); no reference scene, screenshot set or validation run covers it here yet; every run and measurement of ours so far is the Series X version. A contributor's
+  Series S validation run (issue #67) found one error the Series X version does not show (07033, fixed by PR #69). Issue #43 measured Series S
+  mode on the reference card: the geometry passes scale with its lower resolution, the RT/GI walkers do not.
+- **Next:** the standard scenes, the validation run
+  and loud summary in Series S mode, and a list of what differs from the Series S console.
+- **Start:** `crates/victory-hle/src/modules/xgame.rs`, `tools/play.sh`, `docs/SCENES.md`.
 
 ### Ray tracing and GI parity
 - **Goal:** the ray-traced lighting matches the console.
@@ -285,18 +401,17 @@ to translate or compile new shaders are exempt and reported separately.
 - **Known:** first baseline on 2026-11-30 (house, 52 world s; core checks, thread safety and shader checks, errors
   only): 28 distinct errors (most fixed since by PRs #18-#28; what is left is listed). RADV accepts all of them today, which is why nothing looked wrong. Until each is fixed
   it stays on this list, and the validation run accepts only the errors listed here. Remove a line with its fix.
-  - Thread safety: the live and submit threads use the same objects at the same time: a swapchain
-    (`vkQueuePresentKHR` vs `vkAcquireNextImageKHR`) and a fence (`vkGetFenceStatus`/`vkResetFences` vs
-    `vkQueueSubmit`). Which object a run hits depends on timing (`UNASSIGNED-Threading-MultipleThreads-Write`,
-    `-Read`).
-  - Features used but not enabled: compute shader derivatives (`VkShaderModuleCreateInfo-pCode-08740`, `-08742`),
-    mesh/task shader derivatives (`RuntimeSpirv-meshAndTaskShaderDerivatives-10153`).
   - Descriptor limits: every stage counts 12,910,592 resources against `maxPerStageResources` 8,388,606
     (`VkGraphicsPipelineCreateInfo-layout-01688`, `VkComputePipelineCreateInfo-layout-01687`,
     `VkRayTracingPipelineCreateInfoKHR-layout-03428`); owner "Descriptor heap as one array, not seven typed ones".
-  - A 128 GiB buffer; the device maximum is 4 GiB (`VkBufferCreateInfo-size-06409`).
-  - Shared images: a DMA-BUF image bound to memory exported with another handle type
-    (`vkBindImageMemory-memory-02728`, `VkExportMemoryAllocateInfo-handleTypes-09860`).
+  - A 128 GiB buffer; the device maximum is 4 GiB (`VkBufferCreateInfo-size-06409`). Splitting the window into
+    2 GiB sparse buffers at contiguous capture addresses works mechanically (one bias), but a title storage view of
+    2 GiB + 64 KiB starts at a segment boundary and crosses the seam (`VkDescriptorAddressInfoEXT-range-08045`,
+    `VkDeviceAddress-size-11364` with `WIN_SHIFT = 31`), so views must be splittable too; the split alone is not a
+    fix (issue #58).
+  - A colour attachment whose view format differs from the pipeline's (`B10G11R11_UFLOAT` view, `A2B10G10R10_UNORM`
+    pipeline: `vkCmdDraw-dynamicRenderingUnusedAttachments-08910`), issue #37. Seen on: 73ee0ab (RX 6800 XT, not the
+    house scene).
 - **Start:** the validation run in `docs/tools.md` ("Vulkan validation run"); `greenfield/vkback/src/dev.rs`
   (device features), `greenfield/vkback/src/layout.rs`, `greenfield/vkback/src/present.rs`.
 
@@ -338,9 +453,60 @@ to translate or compile new shaders are exempt and reported separately.
   console). RADV on the reference system offers both. Check what each needs from victory-shader's descriptor
   addressing and the raw twins before choosing; the change touches every translated shader (TRANSLATOR_VERSION bump,
   whole-store diff).
+- **Renderer cost** (issue #44, reference card, standing in the world): slot reads at Execute ~12 ms of the
+  renderer's ~37 ms a present; the ~170k slots the title rewrites a frame also cost ~13 ms on the title's submitting
+  thread (victory-gpu `sync_heaps`) before vkback sees them. One array takes out both halves. Seen on: 1da3463
+  (a contributor build with open PRs, not main).
+- **Feasibility (issue #57, a contributor's pass on the reference card):** RADV accepts set 0 as one mutable binding
+  of `heap_slots + RAW_TWIN` = 3,342,336 with all seven types in its list: stride 32 bytes, layout 106,954,752 bytes,
+  ~3.34M per stage, under the limit (probe in PR #68). The backend half (extension, feature, one binding, 32-byte
+  records) is easy. **The blocker is the translator:** dxil-spirv makes one bindless `OpVariable` per (kind, format,
+  descriptor type) at the binding dxil-probe's remapper gives it (`greenfield/vkback/tools/probe.cpp`, `B_SAMPLED=0 ..
+  B_UBO=6`), and differently typed variables on one binding are not allowed in SPIR-V. So the port needs either
+  (1) one bindless variable of raw 32-byte records with the shader reading the type (a lowering change in our
+  dxil-probe / dxil-spirv path), or (2) a raw-device-address descriptor scheme without those variables, or
+  `VK_EXT_descriptor_heap`. But vkd3d-proton (`libs/vkd3d/state.c` ~8168-8195) puts SRV, UAV, buffer, image and
+  usually CBV views into **one** `VK_DESCRIPTOR_TYPE_MUTABLE_EXT` binding with shaders from the same dxil-spirv:
+  differently typed variables on one set/binding are valid descriptor aliasing in Vulkan when each statically used
+  one matches the binding's (mutable) type list. If that holds here, the port needs only the remapper's binding
+  constants pointed at the one binding, not a lowering change; proof first: one shader with two aliased types under
+  validation. **Proof done (issue #57 comment, PR #68 tests):** a sampled image and a storage buffer on one
+  `MUTABLE` binding pass `spirv-val --target-env vulkan1.3` and pipeline creation under validation with an empty
+  log, so aliasing holds on RADV + dxil-spirv and the translator is no longer a blocker: the port is the remapper's
+  binding constants plus the backend.
+  **Runtime facts (issue #57, `vk-mutprobe` on the reference card):** a mutable slot holds one descriptor at its
+  start (ACO loads the 32-byte slot once); within a family every op works on one descriptor (an image descriptor
+  serves sampled and storage, a buffer descriptor serves texel, raw SSBO and UBO), but reading an image descriptor
+  through a buffer op or the reverse, or a half-written slot, **faults the GPU** (twice), where the console reads
+  defined garbage. So a strict one array risks device loss on any kind mismatch and can hold only one family's null.
+  Proposed shape: two mutable family bindings as vkd3d-proton's `VKD3D_BINDLESS_MUTABLE_TYPE_SPLIT_RAW_TYPED`
+  (`state.c` ~8174-8203): images at `heap_slots`, buffers (both texel types, SSBO, UBO) at `heap_slots + RAW_TWIN`;
+  4,589,577 per stage (01688/01687/03428 go), set 0 89 MiB, 3 write positions instead of 9, nulls per family.
+  Open before a game run: structured reads of a non-R32 texel-form descriptor.
+  **Decided (maintainer, 2026-12-01): two mutable families now (PR #68's shape); `VK_EXT_descriptor_heap` later,
+  with the new shader translator, as an optional path with the two families kept as the fallback (AGENTS.md
+  "optional device feature" rule).** One strict array (a cross-family read faults the GPU) and raw records or
+  addresses (a lowering change in every shader) are not taken now. RADV 26.3 offers `VK_EXT_descriptor_heap` unless
+  `RADV_DEBUG=noheap`.
+- **Design notes:** issue #57 has a checklist (one mutable binding of `heap_slots + RAW_TWIN`, the translator's
+  binding constants, `maxMutableDescriptorSize`, null records per type, `SlotMasks`, translator version + store diff).
 - **Seen on:** a535d5c (validation run of PR #34).
 - **Start:** `greenfield/vkback/src/layout.rs`, `desc_counts` (`lib.rs`), `descjob.rs`; vkd3d-proton's
   mutable-descriptor setup (`device.c`, `resource.c`).
+
+### A present runs what every queue holds
+- **Goal:** a present runs only its own queue's held work and what that depends on; other queues keep their waits
+  and page-mapping copies across the present, as on the console (a present does not flush other queues or break
+  their waits).
+- **Known (Seen on: 7725a6bde):** `Call::Present` calls `release(true)` (vkback `live.rs`, mirrored from victory-gpu
+  `queue::release_held(forces())`, "a wait is not kept across frames", a PC shortcut): every held part runs whether
+  its value wait is met ("a wait for a memory value was not met at a present: queue {q} runs on"), every held fence
+  `Wait` is passed whatever the fence's value, and the renderer blocks on every released remap (`maporder::wait_done`,
+  "renderer blocked on one at a present"). Unmet value waits passed at presents: 0 in every run checked (stats line
+  "waits passed unmet at a present"); fence waits passed unmet were not counted. Fork hint: trustno1 5bcfa84c6 ("keep
+  another queue's wait across one present").
+- **Start:** `greenfield/vkback/src/live.rs` (`release`, `remap_front`), `maporder.rs`; agent presentwait
+  (`<scratch>/presentwait/`).
 
 ### Descriptors read at record time
 - **Goal:** answer whether snapshotting descriptor words when a list is recorded differs from the console, whose
@@ -362,23 +528,32 @@ to translate or compile new shaders are exempt and reported separately.
   (`write_null_slot`) for every other "nothing there" case, and the device has `nullDescriptor`. Check the old
   D3D12 path's null-view handling first (rule 8), then `resource == 0` -> `write_null_slot`; delete `null_view`
   and its `nulls` cache.
-- **Start:** `greenfield/vkback/src/slotwrite.rs`, `greenfield/vkback/src/imgview.rs`.
+  **Same question for placed views with no address (issue #123, Seen on: cab86d1):** `frame::texture` gives them
+  `Source::None` ("texture without contents (no address (null placed view) and not in host.bin)", ~400-450 a run,
+  constant after load) and vkback makes the image without a fill, so a draw sampling one reads whatever the arena
+  memory held. Find whether any draw samples them, and what the console reads at address 0; then the same null
+  descriptor, or a loud failure if it can't happen on the console. The XOR render targets and depth in the same
+  list ("texture without contents (render target or depth in an XOR swizzle mode)", ~690 a run) are host-rendered
+  (`docs/learnings/xor-swizzle.md`): fine only if no draw reads one before its first GPU write; check that too
+  (on the console such a read sees the title memory's bytes, here an unfilled image).
+- **Start:** `greenfield/vkback/src/slotwrite.rs`, `greenfield/vkback/src/imgview.rs`,
+  `greenfield/frame/src/texture.rs` (`Source::None`), `greenfield/vkback/src/fill.rs`.
 
 ### Silent defaults for title values
 - **Goal:** a title value outside D3D12's set fails loudly (rule 32) instead of becoming a default.
-- **Known:** `fmt.rs:141` `blend_factor` `_ => ONE`, `fmt.rs:153` `blend_op` `_ => ADD`, `layout.rs:89` sampler
-  address mode `_ => CLAMP_TO_EDGE` (D3D12's CLAMP = 3 rides on that arm: make it explicit), `copysub.rs:95`
-  `footprint_len` assumes 4 bytes for an unmapped format, `pipestate.rs:165` clamps the render-target count to 8
-  silently (`pipejob.rs:366` indexes past it; use `beyond_d3d12` where the description is decoded). The extra
-  words of the ListResetX, CopyResourceX and CopyTextureRegionX records are ignored (`live.rs:1051`, "not decoded
-  yet"): decode them or show they carry nothing.
+- **Done (#82):** unknown blend factor, blend op, sampler address mode and copy footprint format now count a rule-32
+  error (D3D12's ADD and CLAMP are explicit arms).
+- **Known (left):** `pipestate.rs` clamps the render-target count to 8 silently (`pipejob.rs` indexes past it; use
+  `beyond_d3d12` where the description is decoded). The extra words of the ListResetX, CopyResourceX and
+  CopyTextureRegionX records are ignored (`live.rs`, "not decoded yet"): decode them or show they carry nothing.
 - **Start:** the sites above.
 
 ### CopyResource onto itself
 - **Goal:** find out why the title calls CopyResource with the same resource as source and destination
   (D3D12 requires two different resources; vkback skips it, the console's result, and reports it loudly:
-  "CopyResource onto itself").
-- **Known:** seen in a contributor's validation run (`VUID-vkCmdCopyImage-pRegions-00124` before PR #24), not yet
+  "CopyResource onto itself (skipped: the result is unchanged bytes)").
+- **Known:** seen in a contributor's validation run (`VUID-vkCmdCopyImage-pRegions-00124` before PR #24), and in
+  player runs on the RX 6650 XT (issue #103 on d1d6f39: 19 in 150 s; issue #75 on a2a073a, Series X: 14), not yet
   in ours. The picture does not depend on it: the bytes stay as they were.
 - **First:** check our side before calling it a title bug: the HLE decoding of the console call's arguments (which
   registers or stack slots hold destination and source; does the console form take extra arguments?) and that both
@@ -387,13 +562,21 @@ to translate or compile new shaders are exempt and reported separately.
   `greenfield/vkback/src/lib.rs` `copy_resource`.
 
 ### Newly made images show empty for a frame
-- **Goal:** an image the title creates is visible to the next draw that uses it, as on the console.
+- **Goal:** an image or buffer the title creates is visible to the next draw that uses it, as on the console: no
+  slot left null for frames and written again later.
 - **Known:** the stats line counts "slot of an image made while batches sent before it ran: null until they ran
   (victory-gpu show_new_later)": a new image's slot stays null until earlier GPU work has run, about 2,600 times
   in 3 s while playing. In play on 2026-12-01, objects popped in or went black for what felt like one frame and
   were fine again; this is the candidate, not proven (the F9 mark came seconds later). First: F9 or a capture at
   the moment it happens, then match the null slots to the objects.
-- **Start:** `crates/victory-gpu` (`show_new_later`), `greenfield/vkback/src/slotwrite.rs`.
+  **The other slots left null and retried (issue #122, Seen on: cab86d1, house walk):** "slot left null for a cause
+  that can pass (written again later)" 1,634 and "slot written at a retry (what it lacked is there now)" 113 in one
+  window. Their causes (`slotwrite::Exit::Retry`): a buffer view of a buffer whose creation vkback has not seen
+  yet, a placed image or sampler whose creation failed, a texture copy let go because its source went
+  (`lazy_source_gone`). Each reads null where the console reads the resource. Count them by cause first (the note
+  does not say which), then fix the cause (event order, the failed creation, the let-go copy) instead of the retry.
+- **Start:** `crates/victory-gpu` (`show_new_later`), `greenfield/vkback/src/slotwrite.rs` (`Exit::Retry`, `slot_exit`),
+  `greenfield/vkback/src/arena.rs` (`hold_new`, `take_retry_slots`).
 
 ### Loud-fail counters
 - **Goal:** every clamp, default, zero or skip of title data is either quoted console behaviour or a counted error.
@@ -423,6 +606,13 @@ to translate or compile new shaders are exempt and reported separately.
     uncommitted title memory.
   - "pipeline with a program whose lane branches stayed per lane": owned by "Wave-wide regions with per-path
     descriptors" below.
+- **Guarded, never fired:** "label write into memory umem does not back (dropped)" (`landing.rs` `write_label`): a
+  bottom-of-pipe label write into memory umem does not back. Never seen in our runs, so it stays a loud error. On
+  the console the GPU writes it and the title polls the value; if a run ever shows it, the console behaviour to
+  reproduce is a deferred write: record (address, value, timeline serial) and apply it from a worker once the serial
+  completes, with a counted timeout. Prior art: XCL `hle/d3d12x/cpu_writes.rs` (per-queue fence, writes applied in
+  submission order; without it a title there hung after its second frame). Re-implement with umem's timeline, not
+  their D3D12 shape (issue #72). Seen on: 541713298 (main, read).
 - **Start:** `greenfield/umem/src/loud.rs`, `crates/victory-hle/src/loud.rs`, `crates/victory-hle/src/modules/xmem.rs`;
   `docs/learnings/loud-fail.md`.
 
@@ -437,8 +627,27 @@ to translate or compile new shaders are exempt and reported separately.
 - **Next:** catch the return: log the title threads' last HLE calls and the caller chain when the entry point
   returns, then find the title code path that chose 1 (a failed check of something we answer: a file, a service,
   a memory or GPU query). Ask #16's reporter for the logs listed in the reply.
+  A contributor's investigation (issue #16, reference card, GE-Proton11-15): one run hit a stack overflow on
+  `title-main` (1 MiB reserve from the image); an 8 MiB reserve removed that line but 2 of 3 runs still exited ~40 s
+  after the world, so the stack is at most one instance. With `WINEDEBUG=+process` the child logs no
+  `NtTerminateProcess` and none of our exit lines, and the parent `start.exe` reports exit code 1 after the child is
+  gone: the process may end on the Unix side, not through the title's entry point. No amdgpu ring timeout.
+  `VICTORY_STACKS` (suspends threads) adds a nested exception in Wine's SIGUSR1 handler: an artifact, not the cause.
+  Rechecked on: b53e3b5 (main; issue #16 comment): a scripted camera walk from the house save ended with exit 1
+  ~16 s after the world, 0.75 s after a turn, during a burst of first-bind pipelines and shader translations for
+  newly visible geometry (the last present was the frame before the burst); nothing in the validation log, the loud
+  summary or dmesg. Each new view direction brings such a burst, so it is a repro, not one key.
+  Also on an RX 7600 XT (RDNA3, 8 GB; issue #106, Seen on: f104060): 2 of 2 runs exit 1 one to two minutes after the
+  world, with no line in log.txt or vk.log and only the known lane-branch counter in loud.txt.
 - **Start:** `apps/victory/src/run.rs`, `crates/victory-loader/src/windows.rs` (`spawn_main`),
   `crates/victory-hle/src/modules/kernel.rs`.
+
+### Every exit closes the unix gate first
+- **Goal:** no process exit lets Wine unwind a thread that is inside a unix call, so a teardown never adds
+  `panic in a function that cannot unwind` (from `vkback_unix::live_done`) on top of the real cause.
+- **Known:** `crates/victory-gpu/src/unixgate.rs` lists the exit paths that close the gate; the loader's detach-deadline
+  `end_process` does too since PR #64 (`close_no_alloc`). Left: a crash of our own code (issue #60).
+- **Start:** `crates/victory-gpu/src/unixgate.rs`, `crates/victory-loader/src/threads.rs`, `apps/victory/src/run.rs`.
 
 ### The title drops to one draw a frame (boat runs, after a cutscene)
 - **Goal:** find why the title sometimes draws only one draw a frame (a black screen) and, once, never leaves it.
@@ -452,16 +661,33 @@ to translate or compile new shaders are exempt and reported separately.
 - **Next time it hangs:** keep the game open and take thread stack dumps of the title: they show what it waits on.
 - **Start:** `greenfield/tools/frec/frames.py`, `docs/learnings/boat30.md`.
 
-### Player voice silent in phone calls
-- **Goal:** the player character's lines play during phone calls.
-- **Known:** caller voice and ring tones play; no audio warning in the log. Hypothesis: the call voice goes through
-  a DSP effect (phone filter submix) or a speech decode path that is not served. Log every audio coprocessor command
-  kind and DSP effect setup around a call.
-- **Lead (fork sync 2026-11-30):** our DSP module (`dsp.rs`) completes every convolution with silence, and another
-  fork found that the world's speakers (TVs, phone calls) go through those convolutions alone; computing mono
-  1024-frame convolutions brought them back there. Do it our way: the output scaling comes from the hardware's
-  definition or a console reference, never tuned by ear; the kinds still not computed (stereo, 512-frame, other
-  transforms) fail loudly instead of returning silence. Reverb returns are dry for the same reason.
+### Phone calls, TVs and reverb through the audio DSP
+- **Goal:** everything the title sends through the audio DSP is heard as on the console, at the console's level.
+- **Known:** in phone calls the caller's side was silent (the player's lines and the ring tones played; this item
+  first had it the wrong way round, maintainer 2026-12-01). The world's speakers (TVs, phone
+  calls) and the reverb returns go through the audio DSP's convolutions alone; our DSP module completed every
+  convolution with silence, so they were silent.
+- **Done (2026-11-30, verified in the game the same evening):** mono 1024-frame convolutions are computed,
+  ported from trustno1 eca45ac / foxhound 4349ab56e (`docs/learnings/fork-compare.md`); the impulse-response
+  layout and the algorithm are written down in `docs/learnings/dsp-convolve.md`. Left silent loudly (counted
+  at activation, `crate::loud`) instead of silently: stereo and 512-frame convolutions, other block
+  transforms, an impulse response not in the coprocessor's layout, and non-finite words in a response or a
+  block's input. Scaling is the textbook 1/2048 (`VICTORY_DSP_GAIN`, default 1); the fork's by-ear 2.0 was
+  refused per rule 15. A session runs ~9-10 streams at once, which cost ~40 % duty on the title's audio
+  thread (mean 1.2-1.4 ms a block) and broke the audio up — the work now runs on one worker thread per
+  stream (`victory-dsp-convolve`): the worker builds the convolution from the response's activation-time
+  copy (parse and allocations off the audio thread), computes the queued blocks, and publishes the
+  completion after the output, exactly the tolerance the title's status-block polling is built on ("one
+  block later", late commands counted as overruns); the title's audio thread only copies the input into the
+  queue. Verified in the game (23:39 run): mean 110-220 µs a block on the workers, ~10 % aggregate duty, no
+  worker failures. The MAC loop is AVX2+FMA (1.7x; the loop is memory-bound). Per-block compute time is
+  logged every ~10 s (`audio DSP convolve:` line) against the 21.3 ms block budget. The remaining slight
+  breakup is not this item's: its four F9 marks (2026-12-01) all landed on 57-237 ms frame stalls (one
+  655 ms into a frame) while the convolution compute stayed at or under 2 ms, and an 85 ms PipeWire buffer
+  changed nothing (`docs/learnings/dsp-convolve.md`) — it belongs to the slow-frame and streaming topics.
+- **Next:** settle the gain from the hardware, not by ear (rule 15): read the schedule block's word 0xFFFFACE1 for
+  the hardware's scaling, or compare against a console reference; then make it a constant and drop
+  `VICTORY_DSP_GAIN`.
 - **Start:** `crates/victory-hle/src/modules/dsp.rs`, then `audio.rs`.
 
 ---
@@ -531,6 +757,11 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
 - **Known:** ranking by GPU ms x code-size ratio: ray binning (3.1x, 339 loops), BVH refit (4.9x), distant shadow
   trace (122 spilled registers), BVH copy (6.9x), screen-probe trace (3.5x). Uniform root-buffer accesses are
   lowered as per-lane lookups.
+  **Lead from issue #9 (another code base's translation, RGP, prison cell, RX 9070; not measured here):** the
+  character skinning compute programs (`CS_PedStandardSkinning_*` and `CSComputeSkinning*`, suffixes `15f19d85`,
+  `1c34db0a`) run small dispatches (4-17 groups of 32 threads) for 300-360 us each at 96 VGPRs, and the costliest
+  single event there is a `DispatchIndirect` at 168 VGPRs in the title's CopyBatch region. Our ranking has no
+  skinning program in its top 10: check where `15f19d85` and `1c34db0a` land in `rank.md` and in a gpuprof prison frame.
 - **Start:** `greenfield/tools/xlcost/`, `crates/victory-shader/src/emit/lower.rs`, `crates/victory-shader/src/spill.rs`;
   `docs/learnings/xlcost.md`.
 
@@ -554,6 +785,21 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
 - **Start:** `crates/victory-gpu/src/draw.rs`, `crates/victory-gpu/src/shader_cache.rs`,
   `greenfield/vkback/src/live/liststage.rs`.
 
+### Texture images that differ from their title memory
+- **Goal:** every texture image holds what its title memory holds after its fill.
+- **Known:** a `shot.texcheck` at one house-save view found four images with fewer non-zero bytes than their title
+  memory: a 1024x1024 BC7 mip chain (title 18.7 % non-zero, image 1.2 %), two 512x512 BC7 chains (22.9 % against
+  5.7/5.8 %) and a 49 KB float table (28 % of bytes differ), issue #59. Either a fill is partial or the image was
+  filled from another texture's bytes. Seen on: feb6d04 (a contributor build); recheck on main first (AGENTS.md
+  rule 37). `VKB_VALDUMP` could not patch the pass ("no Int64 type").
+  Rechecked on: a2d52e2 (main, BCPack tables set; issue #59 comment): three textures (2,088,960 / 522,240 /
+  522,240 B), both sides ~100 % non-zero now, but 86-98 % of the bytes differ. With both sides full, a layout
+  difference (tiled against linear) is as likely as a wrong fill: check what layout `texcheck` compares first. Its
+  report lines did not reach vk.log before the run ended (the bins were written).
+- **Next:** confirm `texcheck` compares like with like (tiling); then name the textures by id and compare their fill
+  against title memory.
+- **Start:** `greenfield/vkback/src/texcheck.rs`, `greenfield/vkback/src/fill.rs`.
+
 ### One texture entry
 - **Goal:** one `TexEntry` per texture with one `let_go` / `forget`, and one slot-retry type that always uncaches.
 - **Known:** texture state is spread over ~11 maps; four let-go paths each skip different entries; three
@@ -566,18 +812,19 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
 - **Known:** `greenfield/frame/src/tiling.rs` duplicates `crates/victory-formats/src/texture.rs` and has already
   drifted (three formats exist only in victory-formats, so the HLE can describe a layout vkback cannot fill). Six
   format tables in total; one computes the wrong bytes per pixel for four formats. Low risk, ~1 day.
-  `greenfield/frame/src/vkformat.rs` is a second DXGI-to-Vulkan table that contradicts `fmt.rs` (D24S8 as real D24,
-  typeless as float where `fmt.rs` picks integer); its `typeless` and `depth` fields are never read, and vkback
-  reaches it only for six formats (67, 88, 90, 92, 93, 115) through `fmt::dxgi`'s `_` arm. First step: explicit
-  arms for those six in `fmt::dxgi`, `_` returns None, delete `vkformat.rs` and `TextureInfo.vk`
-  (`frame-textures` prints the DXGI number).
-- **Start:** the two files above, `greenfield/frame/src/vkformat.rs`, `greenfield/vkback/src/fmt.rs`.
+  The DXGI-to-Vulkan table is one since PR #77 (`fmt::dxgi`; frame's `vkformat.rs` is gone), and a test holds its
+  bytes per texel to the layout table, except the depth-stencil formats (combined Vulkan texel vs the console's
+  depth plane).
+- **Start:** the two files above, `greenfield/vkback/src/fmt.rs`.
 
 ### The renderer outside `diagnostics`
 - **Goal:** the vkback recorder and transport build unconditionally; the `diagnostics` feature keeps only real
   diagnostics.
-- **Known:** the only renderer route compiles only with `--features diagnostics` (about 200 cfg sites), so every
-  build uses it.
+- **Known:** #119: the recorder and transport build in every Windows build (`cfg(windows)`); a Windows build
+  without `diagnostics` compiles and clippy is clean. Not done yet: a run of such a build (`tools/build.sh` still
+  passes `--features diagnostics`), and the native (non-Windows) victory-gpu build is not clippy clean (unused
+  `OnceLock` in `pipeline.rs`, unused `this`/`counter` and a needless `mut` in `list.rs`; CI does not run native
+  clippy on victory-gpu).
 - **Start:** `crates/victory-gpu/src/lib.rs`, `crates/victory-gpu/Cargo.toml`.
 
 ### Slim victory-gpu
@@ -585,7 +832,26 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
 - **Known:** opt-in paths nobody enables (`port_descriptors.rs`, 519 lines; `titlewrite` + decode, ~1,100 lines),
   a test-only `Written::Value`, root-signature tests that fail on every run because the host D3D12 serializer is
   gone, write watching requested on every title reservation although nothing reads it (removal decided).
+  victory-gpu's own shader cache (`shader_cache.rs`, 578 lines, set up at every start by `apps/victory/src/run.rs`
+  `use_shader_cache`, read by `pipeline.rs`, `queue.rs`, `vklive.rs`) is the D3D12 path's: vkback has its own store
+  (`vkback/src/shader.rs` `cache_folder`, keyed on every translator switch). Its hand-kept switch list misled a PR
+  review (#36, 2026-12-01). Check what of it a run still reaches, then delete it (or keep only what vkback calls).
 - **Start:** `crates/victory-gpu/src/`, `crates/victory-hle/src/modules/xmem.rs` (`MEM_WRITE_WATCH`).
+
+### victory-hle's switches in the toggle inventory
+- **Goal:** every environment switch victory-hle reads is in `greenfield/tools/policy/toggles.txt` with its owner,
+  reason and removal at its definition, and the policy test enforces it (AGENTS.md rule 2).
+- **Known:** the toggle walk in `greenfield/vkback/tests/policy.rs` covers only `greenfield` and
+  `crates/victory-gpu` (`ROOTS`), so victory-hle's switches (`VICTORY_DSP_*`, `VICTORY_XMA_DUMP`,
+  `VICTORY_AUDIO_CAPTURE`, ...) are never checked: 44 `VICTORY_*` names there are not in `toggles.txt`, and
+  listing one fails the test because nothing in `ROOTS` reads it (issue #65). Seen on: 2e913f9d3 (main, counted).
+  Since PR #79 the walk covers victory-hle and its 28 switches are listed, so a new one can't slip in unlisted.
+  Most definitions give a reason but no owner or removal condition yet.
+- **Next:** give each switch an owner and a removal condition at its definition, or delete it (rule 2). First the
+  `ab` ones whose question looks answered (default on, `0` turns off): `VICTORY_MAP_LEAN`, `VICTORY_SECTION_WINDOW`,
+  `VICTORY_INPLACE_COMMIT`, `VICTORY_PORT_CONSTANTS`, `VICTORY_DSP_CONVOLVE`. `VICTORY_DSP_GAIN` falls back to its
+  default when the value does not parse, which rule 2 now forbids, and it tunes a constant (rule 9b).
+- **Start:** `greenfield/vkback/tests/policy.rs`, `greenfield/tools/policy/toggles.txt`, `crates/victory-hle/src/`.
 
 ### One unix library
 - **Goal:** fold the older `umem-unix` / `umem-pe` pair into `vkback-unix`; one loader, one table of call codes.
@@ -595,10 +861,7 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
 - **Goal:** no handling for formats, values or callers that cannot occur (AGENTS.md "Less code wins", existing
   code too); where the case is impossible, it fails loudly instead.
 - **Known (sweep 2026-12-01):**
-  - Format arms no producer reaches (every image format comes from `fmt::dxgi`): 9 arms in `fmt.rs`
-    `is_vk_integer` (B8G8R8A8_UINT/SINT, A8B8G8R8_UINT/SINT, A2B10G10R10_SINT, A2R10G10B10_UINT/SINT, R64_UINT/SINT),
-    7 in `clear.rs` `color_value` (3-channel 8/16-bit, A2R10G10B10_UINT, B8G8R8A8_UINT), A8B8G8R8_SRGB in `fmt.rs`
-    `linear_of` (its "93 -> 88" doc is wrong) and in `present/scale.rs:81`.
+  - ~~Format arms no producer reaches~~ removed by #83.
   - Items with no caller: `zero_range` (`lib.rs:1907`), trait `GpuMemory` (`frame/src/backend.rs:168`),
     `Warm::is_known`, `vicrec` `Entry::is_draw`, `umem` `Memory::lookup_table`, the `_unused` stub (`lib.rs:4244`),
     the unread `_sample` parameter of `view_for`.
@@ -618,38 +881,23 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
   `crates/victory-hle/src/modules/xmem.rs` 3,437. The size check only covers greenfield and victory-gpu.
 - **Start:** `greenfield/vkback/tests/policy.rs`.
 
-### Dead and answered toggles
-- **Goal:** remove switches that have only one used setting, and the byte-watch probes that overlap `VKB_WATCH`.
-- **Known:** 22 switches with an answered question or a single used setting are still read (sweep 2026-12-01):
-  `UMEM_BIND_COALESCE` (on), `VKB_ARENA_BLOCK_MB` (256 MiB constant), `VKB_CLEAR_CONVERT` (on; the off branch clears
-  integer images with float bits, `clear.rs:122`), `VKB_FAULT_SITES` (gone), `VKB_GPUCMP` (gone), `VKB_HEAP_SLOTS`
-  (1,245,184 constant), `VKB_KEEP_DESTROYED` (off, the graveyard goes), `VKB_LINEAR_INPLACE` (on), `VKB_MARKS`
-  (marks only in a profile frame and vk-replay), `VKB_MERGE_PASS` (on), `VKB_NARROW` (on; 5 branches in `sync.rs`),
-  `VKB_PIPE_THREADS` and `VKB_TRANSLATE_THREADS` (constants), `VKB_PRESENT_CALL` (off), `VKB_ROOT_VRAM` (off),
-  `VKB_STATS` (pick always on or off), `VKB_SYNC` (precise only; global and title-all go), `VKB_TEX_LAZY` and
-  `VKB_TITLE_KIND` (vk-replay, default), `VKB_TEX_POLL` (off, the pre-texwatch poll path goes), `VKB_WINDOW`
-  (constant), `VKB_XOR_DETILE` (on). Value in brackets: what stays. Also stale switch names in docs: `lib.rs:502`
-  `batch` says VKB_BATCH (it is `!VKB_SYNC_OPS`), `watch.rs:5` VKB_WATCH_ZERO (read nowhere), `srclife.rs:43`
-  "spill off" (the switch is gone).
-- **Start:** `greenfield/vkback/src/switches.rs`, `greenfield/tools/policy/toggles.txt`, `docs/learnings/cleanup.md`.
+### Byte-watch probes that overlap VKB_WATCH
+- **Goal:** one way to watch title bytes: the byte-watch probes that overlap `VKB_WATCH` go.
+- **Known:** the 16 single-setting switches of the 2026-12-01 sweep are all removed (#81, #85, #88, #90/#100, #91,
+  #92, #93, #99, #107). Left from the same item: the byte-watch probes next to `VKB_WATCH` (`watch.rs`).
+- **Start:** `greenfield/vkback/src/watch.rs`, `greenfield/tools/policy/toggles.txt`, `docs/learnings/cleanup.md`.
 
 ### Event stream
 - **Goal:** one definition of the event stream (vicrec's format) shared by the recording side and vkback live;
   decode once only if a measurement shows the cost.
 - **Start:** `greenfield/vicrec/`, `crates/victory-gpu/src/record.rs`, `greenfield/vkback/src/live.rs`.
 
-### Retire the file-capture toolchain
-- **Goal:** delete everything that only reads capture files.
-- **Known:** captures to a file (`VICTORY_RECORD`) were removed on 2026-11-29 and no capture is left to read, so
-  these tools have nothing to run on: vkback's `vk-replay`, `vk-texdiff` and `vk-restore-test`; frame's
-  `frame-decode`, `-indirect`, `-passes`, `-replay`, `-textures` and its examples; the capture-only parts of
-  `frame` (`Replayer`, `memrestore`, snapshots), `vicrec::restore`, the capture fill in `vkback/src/tmem.rs`,
-  and the `VKB_*` switches only they read. Kept: vicrec's event format (vkback live streams the title's calls
-  in it), `vk-store`, `vk-xlcost`, `greenfield/tools`. Check each live maintainer before deleting (scan, tmem and
-  residency share types with live). The one-shader hang repro (`VKB_TEST_SHADER`, dummy descriptors) comes back
-  only when needed, as a small tool that reads the shader store.
-- **Start:** `greenfield/vkback/src/bin/`, `greenfield/frame/`, `greenfield/vicrec/src/restore.rs`,
-  `greenfield/tools/policy/toggles.txt`; `docs/learnings/replay-and-capture.md`.
+### Code only the capture tools used
+- **Goal:** with the capture tools gone (#107), remove what only they reached.
+- **Known:** `VulkanBackend` still has `live == false` paths for the replay (`be.live` is set only in `live.rs`; e.g.
+  the per-list issue copy in `lib.rs` for the old replay report), and `shader::Containers::Dir` (a capture's shader
+  folder) is left for tests. Check each before removing: vk-xlcost and vk-mutprobe may construct a backend.
+- **Start:** `grep -n "self.live\|\.live =" greenfield/vkback/src`, `greenfield/vkback/src/shader/tools.rs`.
 
 ### Texture writes without page guards
 - **Goal:** detect title writes to textures without page guards (1.5-4.6 ms a frame of refresh work, and a race),
@@ -667,7 +915,8 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
   a measure mode (no shots, build lock held, fixed world window), warm caches, shot points.
 - **Known:** the first version builds everything into one folder and starts a manual run with the standard
   switch set. The measurement helpers `greenfield/tools/frec/` (flight recorder reader, samplers) and
-  `greenfield/tools/gpuprof/` are in the repo; scene starts, the picture gate and the measurement harness are not.
+  `greenfield/tools/gpuprof/` are in the repo. Scene starts from a save: `tools/save.sh` and `play.sh`
+  `VKTORY_SAVE=<name>` (#117). The picture gate and the measurement harness are not in the repo yet.
   vkback finds rect-gs next to translate-dir; a translate-dir copied alone brings back a triangle-grid artifact.
 - **Start:** `tools/`, `docs/learnings/running-the-game.md`, `docs/learnings/picture-gate.md`, `docs/tools.md`.
 
@@ -701,16 +950,11 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
 
 ### Failing and flaky tests
 - **Goal:** a clean test run.
-- **Known:** a victory-hle save-game link-limit test needs an NTFS temp folder; an xmem test is flaky (failed 1 of
-  2); the victory-gpu root-signature tests (see Slim victory-gpu).
+- **Known:** the victory-gpu root-signature tests (see Slim victory-gpu). Fixed today: the save-game link test runs
+  anywhere (#105); the flaky xmem test was a real lost write on partial unmaps, fixed by one view per page (#109, #110).
 - **Start:** `crates/victory-hle/src/modules/xgamesave.rs`, `crates/victory-hle/src/modules/xmem.rs`.
 
 ---
-
-### Continuous integration on Linux
-- **Goal:** a CI that builds and tests what the project actually ships, on Linux: the PE via cargo-xwin, vkback-unix, vk-store, translate-dir, the native tests (shader, formats, core, umem, vkback lib + policy), and clippy without warnings.
-- **Known:** the inherited Windows workflow was removed; the workspace has ~45 clippy warnings to fix first.
-- **Start:** `tools/build.sh`, `xtask/`.
 
 ## Stability
 
@@ -728,8 +972,194 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
 - **Known:** not reproduced in 7 runs (~16 world minutes), including runs under the validation layer with GPU-assisted
   descriptor checks and a descriptor-buffer sentinel; none of vkback's own candidates is supported by evidence. Turn
   on the bind log in long runs so the next fault decodes.
+  **Reproduced on another card (issue #75):** RX 9060 XT (RDNA4, GFX1200), Mesa 26.3.1, Proton Experimental 11,
+  4K output, warm store, standing in the open world: 2 of 3 long runs fault, SQC data read with `PERMISSION_FAULTS 3`
+  in RADV's own VA range (`0x80001e96a000`, `0x80001e800000`; kernel: thread `vkback-submit`), then device loss.
+  Series X faulted ~6 min after world entry, **Series S ~30 s after** (the fastest repro so far). Not a title-window
+  address; loud summary shows only owned kinds. Seen on: 445a596 (first on d084757).
+  **Decoded (issue #75, bind log, Rechecked on: 7a713d2; 16 GB card):** Series S faults 3 of 3 runs at the same page
+  `0x80001e800000` after ~750-800 presents. No bind ever covers that page (no unbind either): a stray read into a
+  hole of RADV's 32-bit window, not a freed object. The only large object below is one 235.0 MiB buffer at the
+  window base (`0xffff800000000000`, length `0xeb00000`); the fault is 488 MiB past its start. *Guess, not measured:*
+  235 MiB is our descriptor set 0 with the seven typed bindings (issue #57), so this would be a scalar descriptor
+  load at an index ~16M slots past the heap (`heap_slots` 1,245,184): a garbage or mis-scaled slot index in a
+  translated shader.
+  **Reproduced on the reference card (2 of 2 Series S runs, boat and prison starts, main 440caf954):** GPUVM fault at
+  `0x80001f000000`, device lost at present ~920. Bind log: two 235.0 MiB buffers in the 32-bit window, the descriptor
+  buffer before and after `use_direct_descriptors` moves it (the first, at the window base, is unbound; the second
+  at `0x0f800000` stays, ending `0x1e300000`); nothing ever covers the fault page, 13 MiB past the second's end.
+  (The fault address being twice the second buffer's was a coincidence; see the RDNA2 log below.) vkback's own
+  descriptor-buffer offsets are 0 (tape.rs). Next: find the dispatch/draw that faults (the last submission's pipelines; a bound check on
+  descriptor indices in a diagnostics build) and whether its index or its base is wrong. Runs: <scratch>/ss75.
+  **Third card (issue #75 comment):** RX 6650 XT (RDNA2, 8 GB): Series S always faults seconds into loading, Series X
+  never; same SQC data read, `PERMISSION_FAULTS 3`, at `0x800023000000`, device lost at present 820.
+  **Its bind log (Seen on: 900b465) rules out "twice the address":** the descriptor buffer is `0x11100000` long
+  there, moved to `0x11200000`, ending `0x22300000`; the fault is `0xd00000` (13 MiB) past that end, **the same
+  distance past the end as on the reference card** (`0x1e300000` -> `0x1f000000`), with a different buffer size.
+  So: a read a fixed number of bytes past the end of the moved descriptor buffer, not a descriptor-size-scaled
+  index (that would scale with RDNA2's bigger descriptors). The RX 9060 XT faults (`0x1e800000`, `0x1e96a000`) are
+  5-6.4 MiB past the same end. Its cursor image freezes after the loss on X11 (xmonad), probably the GPU
+  reset's effect on the display; a clean quit leaves it fine.
+  **Cause found (2026-12-01, `docs/learnings/cbv-twin-fault.md`):** a shader reads a constant buffer it picked from
+  the heap; the translator (`raw_twin`) moved that read to the raw-twin index 2^21 + i, but it stays a CBV handle, so
+  dxil-spirv reads binding 6 (uniform buffers, the last binding) at 2^21 + i, where vkback keeps nothing. Binding 6
+  has 1,245,184 x 16 B, so slot 2^21 is exactly 13 MiB past the descriptor buffer's end on both cards. Before #34
+  (binding 6 at 2^22 slots) the same reads hit the null fill: those constants silently read as zeros. 639 of 4,552
+  translations had the access. The Series X rare loss on post-#34 builds is the same bug (data-dependent branch);
+  the older one-time fault before #34 is not explained by it. **Fix:** branch `ss75-devloss` (`raw_twin` moves only
+  raw reads; TRANSLATOR_VERSION 13), merged: Series S boat and prison 120 world s each, no fault (main faulted at
+  present ~920); validation run without new errors; Series X picture gates prison and boat pass.
+  **Rechecked on: 1fab7d5 and dfb18d9 (issue #75, RX 6650 XT, Series S): no page fault** over several runs (it
+  faulted seconds into loading before). The café cutscene renders black, and one run lost the device to a GPU hang
+  there: "Series S: cutscenes render black, and one GPU hang" below. Rechecks still wanted: the RX 9060 XT Series S run
+  and a long Series X run. What stays open here is the older one-time fault from before #34.
 - **Start:** `greenfield/vkback/src/desccheck.rs`, `greenfield/vkback/src/cbpool.rs`;
   `docs/learnings/cmdpool-fault.md`, `docs/learnings/device-loss.md`.
+
+### The bind log write under its lock stalls every thread for seconds
+- **Goal:** writing the bind log (`UMEM_BINDLOG`) never blocks a thread that logs a bind; a slow disk costs log
+  lines (dropped and counted), never frames.
+- **Known (Seen on: the presentwait measurement build, greenfield/main + counters, RX 9070 XT, boat start 300 s;
+  run <scratch>/presentwait/runs/m-boat, lat.txt):** once, at present ~846, one Execute took 11,380 ms, 11,374 ms of
+  it in "slot_reads at Execute (index slots)". It overlapped remap 715154 on the streaming queue: taken 56 us after
+  its release, done 11.4 s later, at the same moment the renderer went on ("page-mapping copy 715154 ... not done after
+  5 s", given up 1, longest remap 11,395 ms). So the two most likely blocked each other (umem's locks or a bind flush);
+  not seen in the earlier 300 s boat runs (long-main, long-c).
+  **Second occurrence (presentwait b1, d7e770388, boat 300 s, world 142 s):** one Execute took 2,291 ms (renderer CPU
+  29.7 ms of it: blocked, not busy), the descriptor helper ("aside") 2,299 ms at the same time, no remap in flight.
+  **Cause, from the stats line of both runs:** "lock waits of the renderer: umem/src/bindlog.rs:46" 11,340.7 ms
+  (m-boat) and 2,290.2 ms (b1), with "bind flush: bind log write 2299.3 ms" and a system IO stall (PSI IO 1,133 ms in
+  b1's window; m-boat's window had heavy swapping, IO 2,136 s system-wide). `bindlog::line` writes the 64 KiB buffer
+  to `binds.txt` under the log's lock, so a slow disk write blocks every thread that logs a bind: the renderer, the
+  descriptor helper and the remapper's bind flush. Rule 31 (no run IO on a hot thread); the class is queue row 0t
+  (async-writes). Not remaps waiting on slot reads: the remap in m-boat waited on the same lock.
+- **Start:** `greenfield/umem/src/bindlog.rs` `line`/flush: hand the buffer to a writer thread, drop and count on
+  overflow (rule 31); `UMEM_BINDLOG` is set in every verify run (`<scratch>/verify/inner.sh`).
+
+### Reads of pages while their remap is under way
+- **Goal:** no work of a remap's own queue reads title memory whose mapping that remap is changing; reads by other
+  queues' work stay allowed (the console does not order them against it either).
+- **Known (Seen on: b129dd461, house validation runs):** `vkback/src/maporder.rs` `check` counts every title address
+  vkback resolves (fills, buffer views, copies, labels, indirect arguments) that lies in a page of a remap released
+  to the remapper and not yet done: "reads while a remap was under way" (vvl-pr127: 972; a second main run: 2,379; the
+  in-place fix runs: 4,129 and 3,936; boat start A/B/B/A: main 5,284 and 9,164, fix 5,455 and 5,151: the count swings
+  with the run, not with the fix). Its own comment: legal for other queues' work, a race for the remap's own
+  queue's slot reads (they come at its Execute, before the held parts run). The counter does not tell the two apart,
+  so how many are races is not known.
+- **Start:** split the count by queue (the remap's own vs others), then make the own-queue slot reads wait for the
+  remap or come after it. `greenfield/vkback/src/maporder.rs` (`check`, `release_and_wait`), `live.rs`
+  (`remap_reached`, `held`); `docs/learnings/map-order.md`.
+
+### Shadows flicker on a character in the boat start cutscene
+- **Goal:** the shadows on characters in cutscenes are stable from frame to frame, as on the console.
+- **Known (Seen on: 63a18bf, RX 9070 XT, boat start, the cutscene before the deck):** the shadows on a character's
+  face flicker in the cutscene. Not a regression: a build bisect (2026-12-01) found the flicker already in the first
+  build that draws this shadow at all, #19 (2673964, "a targetless draw renders over the device's largest
+  framebuffer"); builds before #19 draw no shadow there. So the shadow pass has rendered this shadow wrong since it
+  first became visible. Suspects follow from #19: what the targetless draw writes and over which area (the
+  device's largest framebuffer vs the console's own extent for that pass), and what reads its result.
+- **Start:** one RenderDoc capture of a frame with the wrong shadow (`docs/tools.md` "RenderDoc frame capture"):
+  the targetless draws of the shadow pass, their viewport/scissor and render area, and the consecutive frames'
+  results compared.
+
+### In-place linear textures: contents check
+- **Goal:** proof per texture that a linear texture bound in place shows the title's bytes, not only that the
+  pictures match main.
+- **Known (Seen on: main after #121's fix, RX 9070 XT):** the in-place image is created UNDEFINED (external handle
+  type, VUID-VkImageCreateInfo-pNext-01443) and acquired from `VK_QUEUE_FAMILY_EXTERNAL` in GENERAL. No spec text
+  promises that keeps bytes written outside the image; it holds on RADV because linear images have no metadata.
+  The picture gates (prison, boat) pass, which is indirect. A texcheck in-place pass (copy each shown in-place
+  image out, compare with the title rows; branch greenfield/linear-inplace, commit ad1816834, not merged) stopped
+  the renderer when triggered in a house validation run (vk.log ends at the trigger, the title runs on), so it gave
+  no answer.
+- **Start:** `greenfield/vkback/src/texcheck.rs`, `imgmake.rs` (`make_linear_in_place`); find why the pass
+  stops the renderer (a wait on its own submission?), then run it in the house and boat scenes.
+
+### Render targets bound in place over their title memory
+- **Goal:** render targets, depth buffers and writable textures live in the title's own memory, as on the console,
+  instead of a separate arena image each; the title's sharing of that memory between them holds as on the console.
+- **Known (Seen on: greenfield/main + the rtsize census, RX 9070 XT, boat start; `UMEM_MEMREPORT=1` memory line):**
+  1,188 GPU-written arena images take 4,041 MB; the title's own size for them is 3,994 MB, but they sit on only 1,696
+  MB of backed title memory (VRAM 1,638, GTT 58): the title places transient targets over the same pages (about 2.35
+  per page, 2,019 pairs at different title addresses). So binding them in place can save up to ~4 GB of VRAM. 670
+  images (2,672 MB) fit the title's data planes by size; 518 (1,369 MB) need more on RADV (console metadata planes
+  not modelled); alignment and contiguity within one umem chunk not measured. Learning: memory-placement.md
+  "Title memory under GPU-written images is backed twice".
+- **Needs:** aliasing as Vulkan allows it: the first use after another target used the memory is a transition from
+  UNDEFINED or a clear, with DCC/HTILE initialised; the 58 MB in GTT would render from GTT.
+- **Start:** the census (`vkback/src/rtsize.rs`), add RADV's alignment per image (a `VkMemoryRequirements` query:
+  rule 35's validation run then applies); `imgmake.rs` (`make_linear_in_place` binds linear textures in place
+  already, the model), `arena.rs`.
+
+### Targets of one description over the same memory are separate images
+- **Goal:** two GPU-written textures with the same description over the same physical title memory show the same
+  bytes, as on the console.
+- **Known (Seen on: greenfield/main + the rtsize census, boat start):** 6 pairs (61 MB) have the same description at
+  different title addresses over the same pages; vkback gives each its own arena image, so a write through one is not
+  seen through the other. `alias_at` (`placed.rs`) only answers views at a target's exact address. Counted only in
+  the census under `UMEM_MEMREPORT` (not in the stats line, rule 32). Also: `Targets::at` keeps one texture per
+  address; a later texture at the same address displaces the earlier one there (208 of 1,188 in the boat start),
+  uncounted.
+- **Start:** count both in the stats line; a write-here/read-there probe on those pairs (does the title read across
+  them?). Fixed for good by "Render targets bound in place over their title memory".
+
+### A character's clothing does not render in a cutscene
+- **Goal:** every part of a character renders, as on the console.
+- **Known (Seen on: the presentwait branch d7e770388 (greenfield/main + the present change), RX 9070 XT, boat start,
+  the cutscene on the boat, ~160 s after the renderer started; F9 marks 1 and 2, <scratch>/presentwait/runs/b2, kept
+  local):** one character shows head, arms and legs, but his clothing (shirt and shorts) is missing: the background
+  shows where the body should be. The other character in the same frame renders fully. It stays like that for the
+  rest of the cutscene (not a one-frame drop), so something that is missing stays missing: a draw never made or
+  always skipped, geometry or a resource that never arrives. The maintainer has seen it before now and then, so it
+  is intermittent between runs. Draws dropped while their pipeline is made: 0 in that run. Not yet rechecked on
+  main (rule 37).
+- **Start:** the F9 mark's stats window in b2's vk.log (draws skipped and why, null slots that stay null, texture
+  or buffer refusals, streaming counters around world ~160 s); which draws make that character's clothing (a mark
+  with a draw list, or the flickercap tool's draw logging) and whether they are issued at all.
+
+### Linear textures not bound in place: count the reasons
+- **Goal:** know why each console-linear texture that is not bound in place is copied instead, and bind every one
+  whose reason is ours rather than the device's.
+- **Known (Seen on: main after #121's fix, RX 9070 XT, house validation run):** "tiling: linear" 20,995, in place
+  12,556; the other ~8,400 take a copy. `imgmake.rs` `make_linear_in_place` returns early, without counting why, for:
+  not 2D; render target, depth or MSAA; more than one mip or layer; depth or BC formats; source not title memory;
+  title bytes shorter than pitch x height; no umem memory at the address; format features or the external-image
+  query refusing. Some are Vulkan's limits on linear images (BC, often mips and layers on a given driver), some are
+  ours. Every copy costs arena memory and a texture refresh when the title rewrites it.
+- **Start:** one counter per early return in `make_linear_in_place`, shown with "tiling: linear" (`fill.rs`
+  `count_tiling`); one house and one boat run; then a task per reason worth lifting.
+
+### Series S: cutscenes render black, and one GPU hang
+- **Goal:** the Series S version renders the café cutscene and the prison cell, and does not hang the GPU there.
+- **Known (issue #75 comments, Seen on: 1fab7d5 and dfb18d9):** RX 6650 XT (RDNA2, 8 GB), Series S version. The
+  café cutscene renders black while audio plays; the pause menu and the skip prompt before it render. Every run
+  so far (several, dfb18d9). On 1fab7d5 (first start, 3,336 shaders translated in 71 s) the device was lost at present
+  1986 to a GPU hang, not a page fault: kernel `ring gfx_0.0.0 timeout, signaled seq=5993885, emitted seq=5993887`
+  (thread `vkback-submit`), ring reset, no `GCVM_L2_PROTECTION_FAULT_STATUS`; vk.log ends with `timeline wait failed`
+  and `DEVICE LOST at present 1986`. A devcoredump exists on that machine.
+  **a2a073a (same card):** the Series X version renders the café scene (some textures missing, as in #103); Series S
+  stays black there and in the prison cell, audio playing. F9 at the café start (Series S): in that window the
+  present waited 1,230 ms for the remapper, the submit thread 1,574 ms on umem's bind lock (`umem/src/binds.rs:480`,
+  81 waits) and 1,805 ms in vkQueueSubmit with the bind flush; 11,535 placed images made. So it is the Series S
+  version on this card, not the scene. **Second card (issue #75, a2a073a era):** RX 9060 XT (RDNA4), the same:
+  Series S black, Series X renders with minor issues. **Reproduced on the reference card (RX 9070 XT, Series S
+  prison start, the #75 fix build at 1fab7d5's state, 2026-12-01):** shots at 20, 40 and 70 world s are 1920x1080
+  with every pixel 0, while the run goes on normally (22.8 fps, 2,732 presents shown, no device loss). The #75 fix
+  runs only checked for the fault, not the picture. So it reproduces here: debug it on the reference card (a
+  RenderDoc capture of a black frame first, AGENTS.md). Not known yet: whether black and hang share a cause.
+- **Start:** an F9 mark while it is black (`vkback mark`, the stats window after it); the hang's devcoredump ring
+  and IB sections; "Rare device loss on a command buffer page" above for the fault-side tools.
+
+### View-index clamps to slots that no longer exist
+- **Goal:** a garbage heap index in a translated shader reads a null, never past its binding.
+- **Known (from the #75 debugging, not seen in a run):** the translator still clamps view indices to 2^21-1
+  (`set_view_heap_limit`, "the null slot below the twins") and twin indices to `(2^21-1) | 2^21`, but since #34 the
+  typed bindings hold only the title's 1,245,184 slots. An index in [heap_slots, 2^21) reads past its binding: for
+  binding 6 past the descriptor buffer's end (stride entries are 0 there, so the constant-buffer branch runs), for
+  bindings 0-3 into the next binding (another descriptor type); twin indices overrun binding 4 into binding 5. Idea:
+  one shared heap size (victory-shader constant asserted equal to vkback's `HEAP_SLOTS`) with one real null slot per
+  binding.
+- **Start:** `crates/victory-shader/src/emit/shader.rs` (`view_heap_limit`, `raw_views`), `greenfield/vkback/src/layout.rs`.
 
 ### Renderer failure handling
 - **Goal:** a stopped renderer ends the process with the reason in the log and the exit code, instead of leaving the
@@ -746,15 +1176,24 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
   `docs/learnings/vram-3.md`.
 
 ### Save calls on the title thread
-- **Goal:** the save submit no longer blocks the title thread (~72 ms per save today); async queue termination and
-  per-callback threads behave as on the console.
+- **Goal:** async queue termination and per-callback threads behave as on the console.
+- **Known:** the save submit runs off the title thread (#118: it blocked ~72 ms per save), one thread per call,
+  applied in call order (`SubmitTurn`).
 - **Start:** `crates/victory-hle/src/modules/xgamesave.rs`, `crates/victory-hle/src/modules/xasync.rs`;
   `docs/learnings/save.md`.
 
 ---
 
-## Recently done (2026-11-28 to 2026-11-30)
+## Recently done (2026-11-28 to 2026-12-01)
 
+- The root workspace's rustc lints (`unsafe_op_in_unsafe_fn`, `unused_must_use`) in all workspaces, every unsafe
+  operation in its own block with its own SAFETY note; xtask checks both lint tables (#101, #102, #104, #108; issue #41).
+- The file-capture toolchain is gone: vk-replay, vk-texdiff, vk-restore-test, the frame-* tools and their capture-only
+  modules (~4,000 lines, #107).
+- Seven single-setting switches and three debug probes removed (#85, #88, #90/#100, #91, #92, #93, #99).
+- Continuous integration on Linux: `.github/workflows/ci.yml` (no GPU) runs `tools/build.sh`, clippy with
+  `-D warnings` in all five workspaces and the native tests; greenfield and wine carry a copy of the root's clippy
+  table, kept equal by xtask's `lint_tables_match`.
 - D3D12 host path removed: vkback standalone is the only renderer (victory-gpu 107.6k -> 21.1k lines).
 - Flat title address model: the GPU reads all title memory through one window at title address + constant; the old
   page directory and copy numbers are gone (~1,000 lines net removed); reads past the window are counted.

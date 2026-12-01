@@ -1,4 +1,4 @@
-//! `VICTORY_DESERIALIZE_CENSUS=<dir>` (diagnostics builds): does every pipeline the title asks for
+//! `VICTORY_DESERIALIZE_CENSUS=<dir>` (Windows builds): does every pipeline the title asks for
 //! through device methods 0x1c8 `DeserializeGraphicsPipelineStateX` and 0x218
 //! `DeserializeComputePipelineStateX` (both refused, `device::refused_deserialize`) get made the
 //! normal way in the same run (0x50/0x58/0x1f0/stream), from containers of the same shaders?
@@ -140,7 +140,7 @@ pub(crate) fn created(shaders: &[Arc<Shader>]) {
     for k in keys {
         c.pipelines.entry(k).or_default().push(index);
     }
-    if !c.descs.is_empty() && c.created % 1024 == 0 {
+    if !c.descs.is_empty() && c.created.is_multiple_of(1024) {
         let missing = report(c);
         if !c.dumped {
             c.dumped = true;

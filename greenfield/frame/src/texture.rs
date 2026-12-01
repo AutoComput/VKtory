@@ -26,7 +26,6 @@
 use crate::d3d::ResourceDesc;
 use crate::hostbin::{HostIndex, HostTexture};
 use crate::tiling::{self, Dimension, Swizzle, TextureDesc};
-use crate::vkformat::{VkMap, vk_format};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TexKey {
@@ -101,7 +100,6 @@ pub struct TextureInfo {
     pub mips: u32,
     pub samples: u32,
     pub format: u32,
-    pub vk: Option<VkMap>,
     /// Format of the contents bytes (differs from `format` when the host
     /// copy uses a stand-in).
     pub contents_format: u32,
@@ -137,24 +135,48 @@ fn swizzle_of(desc: &ResourceDesc) -> Option<Swizzle> {
     })
 }
 
+/// Dimension, width, height, depth (3D, else 1) and layers (1 for 3D) of a texture description; `None` for buffers
+/// and descriptions that make no texture.
+fn shape(desc: &ResourceDesc) -> Option<(Dimension, u32, u32, u32, u32)> {
+    if desc.is_buffer() || !(2..=4).contains(&desc.dimension) {
+        return None;
+    }
+    let dimension = match desc.dimension {
+        2 => Dimension::Tex1d,
+        3 => Dimension::Tex2d,
+        _ => Dimension::Tex3d,
+    };
+    let width = u32::try_from(desc.width).ok()?;
+    Some(if dimension == Dimension::Tex3d {
+        (dimension, width, desc.height, u32::from(desc.depth_or_array), 1)
+    } else {
+        (dimension, width, if dimension == Dimension::Tex1d { 1 } else { desc.height }, 1, u32::from(desc.depth_or_array.max(1)))
+    })
+}
+
+/// The console's layout of a texture description: its data planes (depth, then stencil) and their size, without
+/// the compression metadata (`tiling::Texture`'s shortcut). `None` where the description makes no texture or has
+/// no swizzle mode with a layout.
+pub fn console_layout(desc: &ResourceDesc) -> Option<tiling::Texture> {
+    let (dimension, width, height, depth, layers) = shape(desc)?;
+    tiling::Texture::new(&TextureDesc {
+        dimension,
+        width,
+        height,
+        depth_or_array: if dimension == Dimension::Tex3d { depth } else { layers },
+        mips: u32::from(desc.mips),
+        format: desc.format,
+        samples: desc.samples.max(1),
+        swizzle: swizzle_of(desc)?,
+    })
+    .ok()
+}
+
 impl TextureInfo {
     /// Builds the info of a texture description; `None` for buffers and
     /// descriptions that make no texture.
     pub fn build(key: TexKey, desc: ResourceDesc, address: Option<u64>, host: Option<(usize, &HostTexture)>, seq: u64) -> Option<TextureInfo> {
-        if desc.is_buffer() || !(2..=4).contains(&desc.dimension) {
-            return None;
-        }
-        let dimension = match desc.dimension {
-            2 => Dimension::Tex1d,
-            3 => Dimension::Tex2d,
-            _ => Dimension::Tex3d,
-        };
-        let width = u32::try_from(desc.width).ok()?;
-        let (height, depth, layers) = if dimension == Dimension::Tex3d {
-            (desc.height, u32::from(desc.depth_or_array), 1)
-        } else {
-            (if dimension == Dimension::Tex1d { 1 } else { desc.height }, 1, u32::from(desc.depth_or_array.max(1)))
-        };
+        let (dimension, width, height, depth, layers) = shape(&desc)?;
         let mips = desc.mip_levels();
         let sw = swizzle_of(&desc);
         let tiling = match sw {
@@ -165,31 +187,18 @@ impl TextureInfo {
             None => Tiling::Unknown(desc.layout),
         };
         let fmt = tiling::format(desc.format);
-        let layout = sw.and_then(|swizzle| {
-            tiling::Texture::new(&TextureDesc {
-                dimension,
-                width,
-                height,
-                depth_or_array: if dimension == Dimension::Tex3d { depth } else { layers },
-                mips: u32::from(desc.mips),
-                format: desc.format,
-                samples: desc.samples.max(1),
-                swizzle,
-            })
-            .ok()
-        });
+        let layout = console_layout(&desc);
         let tiled_bytes = layout.as_ref().map(|t| t.planes[0].layout.size);
         let (mut element_bytes, block) = fmt.map_or((0, 1), |f| (f.bytes, f.block));
         let mut contents_format = desc.format;
         let source = if let Some((index, t)) = host {
             // The host copy may use a stand-in format (86 and 115 as RGBA8).
-            if let Some(f) = t.footprints.first().map(|f| f.format) {
-                if f != desc.format {
-                    if let Some(hf) = tiling::format(f) {
-                        element_bytes = hf.bytes;
-                        contents_format = f;
-                    }
-                }
+            if let Some(f) = t.footprints.first().map(|f| f.format)
+                && f != desc.format
+                && let Some(hf) = tiling::format(f)
+            {
+                element_bytes = hf.bytes;
+                contents_format = f;
             }
             Source::HostBin { index }
         } else {
@@ -234,7 +243,6 @@ impl TextureInfo {
             mips,
             samples: desc.samples.max(1),
             format: desc.format,
-            vk: vk_format(desc.format),
             contents_format,
             tiling,
             swizzle: sw.map(|s| s.0),
@@ -353,7 +361,7 @@ impl TextureInfo {
         }
         let block = self.block.max(1);
         let mut base = t.planes[0].layout.read_from(first).min(self.mips - 1);
-        let whole = |side: u32| side != 0 && side % block == 0;
+        let whole = |side: u32| side != 0 && side.is_multiple_of(block);
         while base > 0 && !(whole(self.width >> base) && whole(self.height >> base)) {
             base -= 1;
         }
@@ -536,7 +544,7 @@ mod tests {
         assert!(runs.iter().all(|r| r[0] + r[2] <= tiled_bytes && r[1] + r[2] <= info.contents_bytes));
         // The CPU detile reads the held prefix alone too (live.rs reads `tiled_bytes` of title
         // memory), with the levels the whole texture's detile gives (victory-formats 320c93a3).
-        let full: Vec<u8> = (0..whole).map(|i| (i * 7 >> 3) as u8).collect();
+        let full: Vec<u8> = (0..whole).map(|i| ((i * 7) >> 3) as u8).collect();
         let held = info.detile(&full[..tiled_bytes as usize]).unwrap();
         let whole_out = TextureInfo::build(TexKey::Object(1), desc, Some(0x10000), None, 0).unwrap().detile(&full).unwrap();
         assert_eq!(held[..], whole_out[whole_out.len() - held.len()..]);
@@ -559,7 +567,7 @@ mod tests {
         let Source::TitleMemory { tiled_bytes, .. } = info.source else { panic!("{:?}", info.source) };
         let eq = victory_formats::xor::RenderXor::new(false, 4, 513, 357).unwrap();
         assert_eq!(tiled_bytes, eq.size());
-        let tiled: Vec<u8> = (0..tiled_bytes).map(|i| (i * 13 >> 2) as u8).collect();
+        let tiled: Vec<u8> = (0..tiled_bytes).map(|i| ((i * 13) >> 2) as u8).collect();
         let out = info.detile(&tiled).unwrap();
         let mut want = vec![0u8; out.len()];
         assert!(eq.detile(&tiled, 513, 357, &mut want, 513 * 4));

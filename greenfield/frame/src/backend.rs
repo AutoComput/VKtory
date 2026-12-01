@@ -165,11 +165,3 @@ pub trait Backend {
     fn allocate_upload(&mut self, _size: u64, _alignment: u64, _address: u64) {}
 }
 
-/// Where title memory lives for a backend (route note §5), as far as a
-/// CPU-only replay can answer.
-pub trait GpuMemory {
-    /// Classifies `[va, va+len)`.
-    fn classify(&self, va: u64, len: u64, seq: u64) -> crate::addr::AddrClass;
-    /// Bytes at `va` when held (sparse restore); false otherwise.
-    fn read(&self, va: u64, out: &mut [u8]) -> bool;
-}

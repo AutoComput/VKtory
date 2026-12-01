@@ -7,8 +7,9 @@ Rule numbers quoted in older entries of `docs/learnings/` refer to an earlier nu
 
 ## Goal
 
-Xbox Series X parity on the target system (Linux, AMD RX 9070 XT, RADV): no glitches and a stable
-30 fps, then higher. Lower resolution is fine; accuracy is not negotiable. Wording: this is a port of
+Console parity on supported hardware (Linux, AMD RDNA2 or newer, RADV; reference system RX 9070 XT) with both versions of the title: the Series X
+version as on a Series X and the Series S version as on a Series S, each with no glitches and a stable 30 fps, then
+higher. Lower resolution is fine; accuracy is not negotiable. Wording: this is a port of
 the platform layer, not emulation.
 
 ## Scope
@@ -21,8 +22,10 @@ the platform layer, not emulation.
    comment at its definition. An A/B switch is removed when its question is answered; a switch with
    only one working setting becomes plain code. Use the `VICTORY_`/`VKB_`/`UMEM_` prefixes. *Check:*
    every switch is listed in `greenfield/tools/policy/toggles.txt`; vkback's `tests/policy.rs` fails
-   on an unlisted or no-longer-read switch. *Why:* the D3D12 path grew hundreds of switches, most
-   unused or with one working value.
+   on an unlisted or no-longer-read switch. A switch is read in one place, with one default; a value
+   that does not parse stops the start instead of falling back to the default. *Why:* the D3D12 path grew
+   hundreds of switches, most unused or with one working value; `VKB_HEAP_SLOTS` was read in two places,
+   and one of them turned 0 into a one-slot layout (PR #34).
 
 ## Code quality
 
@@ -30,14 +33,22 @@ the platform layer, not emulation.
    Everything else derives from it or is generated, and a build check fails on a mismatch. *Why:*
    copies drift and disagree silently (a duplicated tiling module lacked the partial-mip fixes, so
    every CPU detile of some textures failed without a sign). The same holds for history: comments
-   say what is true now and why; how the code got there belongs in the commit message.
+   say what is true now and why; how the code got there belongs in the commit message. Comments point
+   at our own code by function or file name, never by line number, which goes stale with the next edit
+   (PR #15).
 4. **File size:** a warning above 800 lines, a build failure above 1,500 lines (tests excluded). Split
-   by responsibility, not by line count. *Check:* vkback's `tests/policy.rs`; current offenders are
-   allowlisted with their line counts in `greenfield/tools/policy/oversize.txt` and fail only when
-   they grow.
-5. **No silent drops.** Every skipped, nulled, clamped or dropped operation is counted and logged
-   once per kind. A fallback is a deliberate choice with a comment at the site saying why it is safe.
-   *Why:* the world was black for hours from two silent drops.
+   by responsibility, not by line count: when a file is too large, name the responsibilities it holds
+   and move each into its own file. Moving a few functions or squeezing lines to get under a count is
+   not a split. A file that really holds one responsibility too large to split gets an exception: its
+   line in `oversize.txt` carries ` -- <why it cannot be split>`, and the maintainer approves it.
+   *Check:* vkback's `tests/policy.rs`; current offenders are listed with their line counts in
+   `greenfield/tools/policy/oversize.txt` (debt without a reason, exceptions with one) and fail when
+   they grow; a debt count is never raised.
+5. **No silent drops.** Every skipped, nulled, clamped or dropped operation is either documented console
+   or reference behaviour, quoted at the site (rule 9b), or an error (rule 9); there is no third kind of
+   "counted fallback". What D3D or vkd3d-proton simply does (a render area clipped to the smallest target)
+   is no anomaly and gets no note or count (PR #54). *Why:* the world was black for hours from two silent
+   drops; a "different format" copy branch dropped size-compatible colour copies without a sign (PR #28).
 6. **Assumptions need proof.** Code that relies on an assumption links to the learning that proves it,
    or says why it is not proven yet and what would prove it.
 7. **Decode foreign structs from one layout definition.** D3D12 descriptions, indirect argument
@@ -53,7 +64,8 @@ the platform layer, not emulation.
    pipeline/shader hash, queue, frame, call site): the first 16 per kind in full, then counted in the
    stats line. (b) Never repair title data (clamp, default, zero, skip) unless the console's or the
    hardware's documented behaviour for exactly that input is quoted at the site; a clamp "to be safe"
-   is a bug. (c) Our own invariants assert in diagnostics builds. (d) `VKB_STRICT=1` turns every such
+   is a bug. The same for constants (gains, thresholds, sizes): they come from the console, the hardware or
+   the title's data, never tuned by eye or ear until it looks or sounds right (PR #66's output gain). (c) Our own invariants assert in diagnostics builds. (d) `VKB_STRICT=1` turns every such
    error into an abort with a stack dump; use it when your change touches code those checks cover.
    (e) A workaround for a proven bug in the game itself is allowed only when it is shown very clearly that
    the game is at fault (not our decoding or emulation; every other explanation ruled out, evidence in the
@@ -85,11 +97,12 @@ the platform layer, not emulation.
     is required; copying is a decision: for each behaviour, ask why the reference does it and whether
     the console does the same, then follow it or deviate on purpose, with the reason in the code and
     the learnings. A claim that code mirrors the reference quotes the function and its guard
-    conditions (file:line). Name the counterpart in the commit message with every guard it carries
-    over and those it leaves out. `docs/learnings/parity.md` lists the mechanisms and their vkback
+    conditions (file:line). Name the counterpart in the commit message and the pull request with every
+    guard it carries over and those it leaves out; "no counterpart" is a finding that needs saying too. `docs/learnings/parity.md` lists the mechanisms and their vkback
     status; update its row in the same change. *Why:* several mechanisms (FirstElement, base-level
     images, mip level 0 handling) were each rediscovered through hours of game runs although the
-    reference had them all along.
+    reference had them all along; PRs #19 and #54 each invented a render area that vkd3d-proton already
+    computes (`command.c`, the device's largest framebuffer, then the minimum over every target).
 13. **The reference is not ground truth.** The D3D12 path is further along, not correct everywhere.
     The ground truth is what the console hardware and the title expect. Workarounds for D3D12 or
     vkd3d-proton limits (host copies, alignment rounding, views D3D12 cannot express) are not copied
@@ -164,8 +177,11 @@ the platform layer, not emulation.
     runs only at points keyed to the scene.
 26. **Check a blocker before you wait on it.** Before you defer work because of a lock, a pending run
     or another change, look at its actual state.
-27. **Definition of done:** it builds; the unit tests of every touched crate build and pass
-    (`cargo test -p <crate>`); translator changes (`crates/victory-shader`) also run the on-card tests
+27. **Definition of done:** it builds; clippy reports no warnings (CI runs it with `-D warnings` in
+    every workspace); the unit tests of every touched crate build and pass (`cargo test -p <crate>`), and
+    a test calls the production function, not a copy of its logic (PR #55's test exercised a re-written
+    loop, not `apply_lines`); a change to what the translator emits bumps `TRANSLATOR_VERSION`
+    (`crates/victory-shader/src/lib.rs`), as every such change has (PR #36); translator changes (`crates/victory-shader`) also run the on-card tests
     under Proton (`cargo test -p victory-shader` alone skips the Windows-only wave64/VALU/waterfall
     tests); it ran in the game where that is what proves it; performance changes were measured against
     the baseline; visual changes have before/after screenshots. Pick the verification that proves
@@ -192,9 +208,14 @@ the platform layer, not emulation.
     A finding counts as reported only in an issue: a pull request description is buried once the pull
     request is merged, and a code comment or a learning alone gets lost. Link the issue from your pull
     request when you found it there. Maintainers answer each issue and, when it needs work, turn it into a
-    docs/TASKS.md item (the reply links the commit).
+    docs/TASKS.md item (the reply links the commit). **Pull requests don't edit `docs/TASKS.md`:** the
+    maintainers keep that list, and an edit in a pull request conflicts with their copy (eight pull requests
+    needed a merge to undo one). Say in the pull request which item or list line your change fixes.
     Anything known to be incorrect (a loud error that fires, a wrong value, a gap) has a docs/TASKS.md item
     or an open issue that names it by its searchable text; a learning explains it but does not own it.
+    Deliberate is not correct: a counted deviation from what the console shows (a slot left null for frames
+    and retried, a texture without contents, a write held back) is known incorrect even when the code does it
+    on purpose as a workaround, so it needs an owner too and is never "by design".
     Before you design around a limit, check that the limit is real in today's code.
 
 30. **A change to code that talks to Vulkan passes a validation run with no new errors.** This covers every
@@ -206,8 +227,8 @@ the platform layer, not emulation.
     "Vulkan validation run"). Every distinct error (VUID) it reports must be on the list in the docs/TASKS.md item
     "Vulkan validation errors"; a new one blocks the merge until it is fixed. If an unlisted error also shows on the
     base commit on your machine (another GPU or driver may report more), open an issue with the error and your
-    GPU and driver; maintainers add it to the list, and it is not your change's fault. The pull request names the distinct errors found. A fix of a listed error removes its
-    line from docs/TASKS.md in the same pull request. *Why:* RADV accepts much invalid usage, so a run that looks
+    GPU and driver; maintainers add it to the list, and it is not your change's fault. The pull request names the distinct errors found. A fix of a listed error says which line it
+    removes; maintainers update the list (rule 29). *Why:* RADV accepts much invalid usage, so a run that looks
     right proves nothing.
 
 31. **One topic per pull request, on current main.** Branch off the current `main`; two topics are two
@@ -225,10 +246,48 @@ the platform layer, not emulation.
     This holds for existing code too: when you touch code that handles a case we never produce (a format,
     flag or branch no caller can reach), remove that handling in the same change, so the impossible case
     fails loudly where it would first appear.
+    The same for our own environment: a driver capability VKtory requires, or a helper thread that has to
+    start, is checked once (at setup, or where it is created) and stops there loudly; there is no degraded
+    second path for unsupported setups (PR #52: sparse title windows without DMA-BUF export; PR #66: the
+    convolution moved onto the title's thread when its worker did not start). An optional fast path whose
+    usual path is equally correct is not such a second path (a linear texture placed in title memory where
+    the driver allows it, `imgmake.rs`; optional device features: rule 38). Two copies of the same logic are one path too many: one helper
+    (PR #64's two drain loops, PR #27's two zero buffers).
 34. **A bug report names the commit it was seen on.** An issue or task that reports wrong behaviour says
     which commit showed it (`Seen on: <commit>`); a later recheck adds `Rechecked on: <commit>`. A fix often
     removes more than the bug it was made for (PR #19 fixed issue #32's black character tab), so a report
     without its commit can't tell whether it predates such a fix.
+35. **Vulkan objects that need external synchronization are used under their lock.** A `VkQueue`
+    (submit, wait idle, sparse bind, present) is used only while holding its lock (vkback
+    `dev::queue_lock()`), and the call site says so in a comment; no `vkDeviceWaitIdle` while another
+    thread may use a queue: wait on your own queue under its lock instead. Check the Vulkan spec's
+    "Host Synchronization" list of the call before calling it from a second thread. *Why:* teardown waited
+    on the device while the bind thread used its queue (issue #38), and the first fix waited on the queue
+    without the lock the submission thread holds (PR #56). The validation run's thread-safety check finds
+    such races only when they happen to overlap.
+36. **`unsafe` is sound and says why.** Every `unsafe` block carries a `// SAFETY:` comment that says why
+    it is sound. Never use a raw pointer, `transmute` or a cast to get past the borrow checker; restructure
+    instead (query into a separate value, split the borrow, reorder). *Why:* a raw pointer taken before a
+    `&mut` reborrow and written after it is undefined behaviour even when it works (PR #69: a feature bit
+    cleared through such a pointer; the fix queried the struct separately and needed no `unsafe`).
+
+37. **A regression comes before existing issues.** When choosing what to work on next, a regression (something
+    that worked on an earlier commit and is broken or slower now: picture, crash, frame time, a counter that went
+    the wrong way) is taken before older open issues. This is about the order of work, not about rejecting
+    changes: a change that is correct but uncovers or causes a regression still gets merged, and the regression
+    becomes a task marked as one, with the commit it worked on and the one it broke on (rule 34). *Why:* the
+    longer a regression sits, the more changes land on top of it and the harder it is to find (PR #30 was right
+    to declare the DMA-BUF handle type; the in-place binds it lost are issue #121, fixed next).
+38. **An optional device feature may make supported hardware faster; hardware without it keeps a working
+    path.** We may use an extension or feature that only some supported hardware offers (`VK_EXT_descriptor_heap`
+    on current RADV, for example) to make the game faster there, as long as hardware without it keeps a complete,
+    correct path that a contributor can run. The choice is made once, at device creation, from what the device
+    reports, and the log says which path was chosen. Both paths are kept working: each change that touches one
+    checks the other, and the reference card can run the fallback on request (an environment switch), so it is
+    tested without other hardware. This is not the "second path" rule 33 forbids: that rule is about cases that
+    cannot happen and capabilities we require; this one is about supported hardware that lacks an optional
+    feature. *Why:* optimizing for the reference card must not make the game unusable on the other cards
+    contributors play on (RDNA2 and newer on RADV).
 
 ## Performance measurements
 
@@ -272,7 +331,9 @@ the platform layer, not emulation.
 
 ## Hard constraints
 
-- Nothing from the title is ever committed (see `docs/asset-policy.md`; `cargo xtask policy`).
+- Nothing from the title is ever committed (see `docs/asset-policy.md`; `cargo xtask policy`), and the
+  repository never says where title data, its format tables or other material that is not ours can be
+  obtained (PR #51).
 - The title dump is read-only; tools never write into it.
 - No kernel parameter tuning: design within the stock limits (on the reference system the TTM/GTT
   limit is about 16 GB).

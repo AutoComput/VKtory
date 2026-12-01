@@ -189,10 +189,10 @@ pub fn make_with(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: 
                 DUAL_SOURCE_PIPES[2].fetch_add(u64::from(a.higher > 0), Relaxed);
             }
             // VKB_VALDUMP: every intermediate value of one pixel shader (valdump.rs, debug).
-            if *stage == vk::ShaderStageFlags::FRAGMENT {
-                if let Code::Db(_, _, hash) = code_of {
-                    crate::valdump::maybe_patch(&mut code, hash);
-                }
+            if *stage == vk::ShaderStageFlags::FRAGMENT
+                && let Code::Db(_, _, hash) = code_of
+            {
+                crate::valdump::maybe_patch(&mut code, hash);
             }
             let u = crate::pipestate::spirv_uses(&code);
             uses.interlock |= u.interlock;
@@ -208,7 +208,7 @@ pub fn make_with(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: 
                 }
             }
         }
-        let mut sizes: Vec<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo> = job.stages.iter().map(|(st, c, w)| vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(stage_size(*st, *w).filter(|&n| n <= HOST_MAX_LANES.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0))).collect();
+        let mut sizes: Vec<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo> = job.stages.iter().map(|(st, _c, w)| vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(stage_size(*st, *w).filter(|&n| n <= HOST_MAX_LANES.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0))).collect();
         let mut sci = vec![];
         for (((st, _, _), m), sz) in job.stages.iter().zip(&modules).zip(sizes.iter_mut()) {
             let mut ci = vk::PipelineShaderStageCreateInfo::default().stage(*st).module(*m).name(c"main");
@@ -423,12 +423,12 @@ pub struct Workers {
     pub all: usize,
 }
 
-/// Pipeline workers during play (`VKB_PIPE_THREADS`, tune, default 3): few, beside the title's own
+/// Pipeline workers during play (3): few, beside the title's own
 /// threads. While the renderer waits for pipelines (a draw's wait, the compile hold) or the store's
 /// warm-up is starting recorded pipelines, every worker works ([`busy_threads`]: all cores but
 /// two), as the user asked (2026-11-27: the precompile used 3 of 16 cores while the game waited).
 pub fn play_threads() -> usize {
-    crate::envc!("VKB_PIPE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(3).max(1)
+    3
 }
 
 /// Workers while loading or waiting for pipelines: all cores but two (at least the play count).
@@ -464,10 +464,10 @@ impl Workers {
                             if q.closed && q.urgent.is_empty() && q.warm.is_empty() {
                                 return;
                             }
-                            if i < q.active {
-                                if let Some(j) = q.urgent.pop_front().or_else(|| q.warm.pop_front()) {
-                                    break j;
-                                }
+                            if i < q.active
+                                && let Some(j) = q.urgent.pop_front().or_else(|| q.warm.pop_front())
+                            {
+                                break j;
                             }
                             q = queue.1.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
@@ -499,6 +499,7 @@ impl Workers {
     }
 
     /// Queues `job`: first in line when a draw waits for it (`urgent`), else behind those.
+    #[allow(clippy::result_large_err)] // Err hands the refused job back to the caller, unboxed
     pub fn send(&self, job: Job, urgent: bool) -> Result<(), Job> {
         let mut q = umem::lockwait::lock(&self.queue.0).unwrap_or_else(|e| e.into_inner());
         if q.closed {
@@ -524,7 +525,7 @@ impl Workers {
     /// Takes the finished results; waits up to `timeout` for one if there is none.
     pub fn take(&self, timeout: std::time::Duration) -> Vec<Done> {
         let (lock, cv) = &*self.done;
-        let mut v = umem::lockwait::lock(&lock).unwrap_or_else(|e| e.into_inner());
+        let mut v = umem::lockwait::lock(lock).unwrap_or_else(|e| e.into_inner());
         if v.is_empty() && !timeout.is_zero() {
             v = cv.wait_timeout(v, timeout).unwrap_or_else(|e| e.into_inner()).0;
         }
@@ -643,9 +644,7 @@ pub fn save_cache(dev: &ash::Device, cache: vk::PipelineCache, path: &PathBuf) -
 mod tests {
     #[test]
     fn the_cache_lives_under_victory_vkback_and_names_the_device() {
-        let mut p = ash::vk::PhysicalDeviceProperties::default();
-        p.vendor_id = 0x1002;
-        p.device_id = 0x7550;
+        let mut p = ash::vk::PhysicalDeviceProperties { vendor_id: 0x1002, device_id: 0x7550, ..Default::default() };
         p.pipeline_cache_uuid[0] = 0xab;
         let path = super::cache_path(&p).unwrap();
         let s = path.to_string_lossy();
@@ -677,7 +676,7 @@ mod depth_clip_tests {
         let (clamp, info) = depth_clip(true, true);
         assert!(clamp && info.unwrap().depth_clip_enable == ash::vk::TRUE);
         // Without it: clamp stands in for "no clip" (state.c:3742).
-        assert_eq!(depth_clip(false, false).0, true);
+        assert!(depth_clip(false, false).0);
         assert!(depth_clip(true, false).1.is_none());
     }
 }

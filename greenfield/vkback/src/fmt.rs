@@ -28,7 +28,7 @@ pub fn dxgi(f: u32, depth_ok: bool) -> Option<(F, u32)> {
         15 | 17 => (F::R32G32_UINT, 8),
         16 => (F::R32G32_SFLOAT, 8),
         18 => (F::R32G32_SINT, 8),
-        19 | 20 | 21 | 22 => (F::D32_SFLOAT_S8_UINT, 8),
+        19..=22 => (F::D32_SFLOAT_S8_UINT, 8),
         23 | 25 => (F::A2B10G10R10_UINT_PACK32, 4),
         24 => (F::A2B10G10R10_UNORM_PACK32, 4),
         26 => (F::B10G11R11_UFLOAT_PACK32, 4),
@@ -49,7 +49,7 @@ pub fn dxgi(f: u32, depth_ok: bool) -> Option<(F, u32)> {
         43 => (F::R32_SINT, 4),
         // D24_UNORM_S8_UINT and its views: RADV offers no D24S8 (AMD hardware has none);
         // D32_SFLOAT_S8_UINT is the depth/stencil format it does offer (bytes: the console's).
-        44 | 45 | 46 | 47 => (F::D32_SFLOAT_S8_UINT, 4),
+        44..=47 => (F::D32_SFLOAT_S8_UINT, 4),
         48 | 50 => (F::R8G8_UINT, 2),
         49 => (F::R8G8_UNORM, 2),
         51 => (F::R8G8_SNORM, 2),
@@ -62,7 +62,11 @@ pub fn dxgi(f: u32, depth_ok: bool) -> Option<(F, u32)> {
         58 => (F::R16_SNORM, 2),
         59 => (F::R16_SINT, 2),
         60 | 62 => (F::R8_UINT, 1),
-        61 | 65 => (F::R8_UNORM, 1),
+        61 => (F::R8_UNORM, 1),
+        // A8_UNORM as Vulkan's alpha-only format (VK_KHR_maintenance5), as vkd3d-proton (utils.c:106). As R8 a
+        // render target kept red and dropped the alpha a pixel shader exports, so the UI's A8 masks stayed empty
+        // and the text drawn through them vanished (controls menu lists and tab names, the notoriety HUD).
+        65 => (F::A8_UNORM_KHR, 1),
         63 => (F::R8_SNORM, 1),
         64 => (F::R8_SINT, 1),
         70 | 71 => (F::BC1_RGBA_UNORM_BLOCK, 8),
@@ -88,31 +92,25 @@ pub fn dxgi(f: u32, depth_ok: bool) -> Option<(F, u32)> {
         119 => (F::R16_UNORM, 2),
         120 if depth_ok => (d16_s8(), 4),
         120 => (F::R8_UINT, 1),
-        91 => (F::B8G8R8A8_SRGB, 4),
-        _ => {
-            let m = frame::vkformat::vk_format(f).filter(|m| m.vk != 0)?;
-            // Bytes per texel (per block) from the console layout's table, not a guess of 4
-            // (115, B4G4R4A4, is 2).
-            // A format the table lacks still gets 4 (as before), but loudly (rule 32).
-            let bytes = frame::tiling::format(f).map_or_else(
-                || {
-                    umem::loud::fail("format without bytes per texel in the tiling table (4 assumed)", || format!("vkback: DXGI format {f} -> Vulkan {}", m.vk));
-                    4
-                },
-                |t| t.bytes,
-            );
-            (F::from_raw(m.vk as i32), bytes)
-        }
+        91 | 93 => (F::B8G8R8A8_SRGB, 4),
+        // X8 forms and the shared typeless name (DXGI 88/90/92/93) name the same Vulkan
+        // format as their typed twins; the console keeps X8 in the description. Bytes per
+        // texel as the console's layout table has them (115 is 2; the test
+        // `bytes_per_texel_agree_with_the_console_layout_table` holds every entry to it).
+        67 => (F::E5B9G9R9_UFLOAT_PACK32, 4),
+        88 | 90 | 92 => (F::B8G8R8A8_UNORM, 4),
+        115 => (F::A4R4G4B4_UNORM_PACK16, 2),
+        // A format the console's layout table cannot price has no Vulkan format here.
+        _ => return None,
     })
 }
 
-/// The linear twin of an sRGB format a storage view can name (victory-gpu resource.rs:636 `SRGB`:
-/// DXGI 29 -> 28, 91 -> 87, 93 -> 88).
+/// The linear twin of an sRGB format a storage view can name: DXGI 29 -> 28 (R8G8B8A8), 91 -> 87 and
+/// 93 -> 88 (B8G8R8A8 and B8G8R8X8, both B8G8R8A8 here).
 pub fn linear_of(f: F) -> Option<F> {
     match f {
         F::R8G8B8A8_SRGB => Some(F::R8G8B8A8_UNORM),
         F::B8G8R8A8_SRGB => Some(F::B8G8R8A8_UNORM),
-        F::A8B8G8R8_SRGB_PACK32 => Some(F::A8B8G8R8_UNORM_PACK32),
         _ => None,
     }
 }
@@ -148,7 +146,10 @@ pub fn blend_factor(b: u32) -> ash::vk::BlendFactor {
         19 => B::ONE_MINUS_SRC1_ALPHA,
         20 => B::CONSTANT_ALPHA,
         21 => B::ONE_MINUS_CONSTANT_ALPHA,
-        _ => B::ONE,
+        _ => {
+            umem::loud::fail("blend factor outside D3D12's set (ONE assumed)", || format!("vkback: D3D12_BLEND {b}"));
+            B::ONE
+        }
     }
 }
 
@@ -156,11 +157,15 @@ pub fn blend_factor(b: u32) -> ash::vk::BlendFactor {
 pub fn blend_op(o: u32) -> ash::vk::BlendOp {
     use ash::vk::BlendOp as O;
     match o {
+        1 => O::ADD,
         2 => O::SUBTRACT,
         3 => O::REVERSE_SUBTRACT,
         4 => O::MIN,
         5 => O::MAX,
-        _ => O::ADD,
+        _ => {
+            umem::loud::fail("blend op outside D3D12's set (ADD assumed)", || format!("vkback: D3D12_BLEND_OP {o}"));
+            O::ADD
+        }
     }
 }
 
@@ -248,14 +253,7 @@ pub fn is_vk_integer(f: F) -> bool {
             | F::R8G8_SINT
             | F::R8G8B8A8_UINT
             | F::R8G8B8A8_SINT
-            | F::B8G8R8A8_UINT
-            | F::B8G8R8A8_SINT
-            | F::A8B8G8R8_UINT_PACK32
-            | F::A8B8G8R8_SINT_PACK32
             | F::A2B10G10R10_UINT_PACK32
-            | F::A2B10G10R10_SINT_PACK32
-            | F::A2R10G10B10_UINT_PACK32
-            | F::A2R10G10B10_SINT_PACK32
             | F::R16_UINT
             | F::R16_SINT
             | F::R16G16_UINT
@@ -270,8 +268,6 @@ pub fn is_vk_integer(f: F) -> bool {
             | F::R32G32B32_SINT
             | F::R32G32B32A32_UINT
             | F::R32G32B32A32_SINT
-            | F::R64_UINT
-            | F::R64_SINT
     )
 }
 
@@ -307,6 +303,21 @@ mod tests {
         assert_eq!(view_kind(64), VIEW_INTEGER | VIEW_SIGNED, "R8_SINT");
         assert_eq!(view_kind(10), 0, "R16G16B16A16_FLOAT");
         assert_eq!(view_kind(58), 0, "R16_SNORM");
+    }
+
+    /// The bytes per texel (per block) here are a copy of the console's layout table: held to it for every
+    /// format both know (rule 3). Except the depth-stencil formats: here their bytes are the Vulkan format's
+    /// combined texel (D32S8 8, D16S8 4, the D16S8 stencil view's R8 1), while the console's table gives the
+    /// depth plane alone; plane copies take their sizes from `copysub::plane_texel_bytes`.
+    #[test]
+    fn bytes_per_texel_agree_with_the_console_layout_table() {
+        const DEPTH_STENCIL: [u32; 6] = [19, 20, 21, 22, 118, 120];
+        let mut bad = Vec::new();
+        for f in (1..=120).filter(|f| !DEPTH_STENCIL.contains(f)) {
+            let (Some((v, bytes)), Some(t)) = (dxgi(f, false), frame::tiling::format(f)) else { continue };
+            if bytes != t.bytes { bad.push(format!("DXGI {f} -> {v:?}: {bytes} here, {} in the layout table", t.bytes)); }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     #[test]

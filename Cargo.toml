@@ -49,6 +49,8 @@ unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
 
 [workspace.lints.clippy]
+# Copied into greenfield/Cargo.toml and greenfield/wine/Cargo.toml; xtask's `lint_tables_match`
+# test fails when they differ.
 all = { level = "warn", priority = -1 }
 # This fork: two style lints are let through until the newer code is tidied
 # (tuple-heavy signatures and indexed loops in the translator and GPU side).

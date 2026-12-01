@@ -242,3 +242,21 @@ prints per-frame medians and draws six frames (`lat.html`; p25 below).
   ef021d00). Two runs each: before g23/g24 p99 275 / 3,706 ms, 14.2 / 11.2 fps; after g29/g30
   p99 146 / 121 ms, max 652 / 191 ms, p50 50.5 / 49.2 ms, 20.0 / 20.0 fps.
 - Lesson: an instrument on the measured thread can be the spike it shows; time the instrument too.
+
+## Slots that are no view, cached (2026-12-01)
+
+- **Cause (code read).** live/slots.rs cached only slots that resolved to a view, so every read of a slot whose
+  words are no view (`Resolved::NotAView`: the tag is not `vVIE`, e.g. a render-target record) was resolved,
+  noted and nulled again (~11.5k index slots a present, prison30.md). `NotAView` comes from the words alone
+  (frame views.rs `resolve` checks the tag before the table) and its write is the same null each time, so it is
+  cached like a view; answers that depend on the table (stale generation, past the table, bad shape) are not.
+  The backend's own writes to a slot uncache it as before (`forget_slots`).
+- **Measured (two pairs, one run a side each; RX 9070 XT 16 GB, Ryzen 5 9600X, Mesa 26.3.1, the player's own
+  save left standing, 180 s after a 120 s load):** recording and submitting lists 13.7/13.7 -> 12.3/13.2 ms a
+  frame (vk.log 5 s lines); renderer thread 77.8/77.2 -> 73.6/76.1 % of a core; fps 27.9/26.7 -> 29.5/26.9
+  (inside the run-to-run spread). A small renderer saving, not a frame-rate change by itself.
+- **What is left (counted, house scene, two more runs of the same build):** of ~23M slot reads per 5 s, 66 % hit
+  the cache. ~2.2M per 5 s still resolve to no view, and all of them lie inside the view heaps (a counter at the
+  insert: 2,231,203 of 2,231,862 in one window). They miss although they are cached, so their words differ from
+  the last read or the address is new (sampled words: float triples, small counters, `ffffffff` fills). No cache
+  holds those; only fewer reads would (the descriptor heap as one array, TASKS.md).

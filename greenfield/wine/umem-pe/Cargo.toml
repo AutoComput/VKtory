@@ -13,3 +13,6 @@ path = "src/bin/umem-test.rs"
 
 [profile.release]
 debug = false
+
+[lints]
+workspace = true

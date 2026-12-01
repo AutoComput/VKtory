@@ -644,6 +644,15 @@ fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
 }
 
 #[test]
+fn the_triangle_node_read_as_a_whole_matches_the_reference_on_the_card() {
+    // The triangle leaf reads the node's whole 64 bytes in one run of loads
+    // instead of the id dword and each vertex at its own offset. Same bytes,
+    // so the same answer for every case as `crate::bvh`.
+    let _memory = Memory::at(BASE);
+    run(true, WHOLE, BASE + u64::from(NODES), true);
+}
+
+#[test]
 fn a_descriptor_of_numbers_is_title_memory_read_through_the_title_window() {
     for wide in [true, false] {
         let native = native(&program(wide, WHOLE));

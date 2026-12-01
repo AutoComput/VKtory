@@ -222,10 +222,6 @@ thread_local! {
 /// before the caller copies it, so a write after the walk is in the copy or
 /// seen by the next asking; a page not found is not reset.
 fn no_reset() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_ASK_NORESET") {
-        return on;
-    }
     // Read here: askings that reset only what they found.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_NORESET").is_some_and(|v| v == "1"))
@@ -2378,7 +2374,8 @@ pub(crate) fn install() {
             let opened = open(&mut g, at, at + 1);
             if opened != 0 {
                 g.opened(block);
-                live::fault_opened(drop(g));
+                drop(g);
+                live::fault_opened(());
                 // Renderer port #2's fallback says who wrote a block of the heap.
                 crate::port_descriptors::faulted(at, r.ExceptionAddress as usize);
                 return EXCEPTION_CONTINUE_EXECUTION;

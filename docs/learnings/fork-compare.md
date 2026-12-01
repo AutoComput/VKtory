@@ -121,6 +121,10 @@ generation, NVIDIA/32-lane shader work, texture pool. Mostly D3D12- or other-car
   outputs silence, so phone calls/TVs are silent here. Port candidate (queue row dsp-convolve). NOT portable as is:
   its gain (x2 over the textbook 1/2048) was set "by ear" (rule 30, PHILOSOPHY): the scaling must come from the
   hardware's definition or a console reference, or be the textbook value with the doubt recorded.
+  *Ported 2026-11-30 — the original work is trustno1 eca45ac ("Audio DSP: compute mono convolutions…",
+  Omnicrash), which the foxhound squash carries; cherry-picked, gain defaulted to the textbook 1/2048 with the
+  doubt recorded, uncomputed kinds loud (see `docs/learnings/dsp-convolve.md`). The queue row's items left:
+  the schedule block's scaling.*
 - 6c67166d4 (v0.8.1 squash): xasync.rs (+113), display.rs, fidelityfx.rs changes; "fewer crashes": read xasync
   for a correctness fix before anything else.
 - 7e776fd61 ocean height map SW_64KB_R_X read-back tiling (port of DoubleGhosty/cool_fox d9f3ea6f8, another fork,

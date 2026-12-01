@@ -30,67 +30,40 @@ VKB_CBV_SSBO           option 1 = the heap's constant views are storage buffers 
 VKB_COVER              debug  coverage dump of one pipeline
 VKB_CLAMP_VERIFY       debug  1 = check indirect dispatches at risk of args read early by the epoch prologue clamp (sync.rs verify_clamp, gpu-hints #5)
 VKB_DIFFBUF            debug  buffer diff
-VKB_DRY                debug  vk-replay: no GPU work
 VKB_VALDUMP            debug  <pixel hash prefix>[:<w>x<h>]: every 32-bit value of that pixel shader at the probe point's 32x32 texels -> <shot>.valdump.bin (valdump.rs, jar)
 VKB_DXIL_PROBE         path   dxil-probe tool
 VKB_FILL               test   constant ramp into one R32_FLOAT texture
-VKB_ARENA_BLOCK_MB     debug  arena block size (device-loss stress: many fresh allocations, devlost-3)
-VKB_GPUCMP             debug  compare a view's bytes as the GPU reads them
-VKB_XOR_DETILE         ab     SW_64KB_R_X textures get addresses (frame tiling.rs); =0 every XOR mode unaddressable
-VKB_HEAP_SLOTS         tune
-VKB_KEEP_DESTROYED     debug  keep destroyed objects (texture code)
 VKB_LAT                debug  latency trace (lat.rs)
 VKB_FREC_ARM           debug  gpuprof on every frame of a window, slow frames kept (frec.rs)
-VKB_LINEAR_INPLACE     ab     linear textures in place (texture code)
 VKB_LIVE_CACHE         path   folder of the translations databases, one SQLite file per translator key (default <store>/db, without a store <VKB_LIVE_DIR>/shader-db; shaderdb.rs)
 VKB_LIVE_DIR           path
 VKB_LIVE_LOG           path
 VKB_LIVE_SHOT          debug  screenshots
-VKB_MARKS              ab     per-op GPU timestamps (cost 5-20 ms; off for GPU busy figures)
-VKB_MERGE_PASS         ab     merged render passes (replay: within noise)
 VKB_MSDEBUG            debug  mesh shader debug
-VKB_NARROW             ab     narrow barrier scopes (replay: within noise)
-VKB_NOP_TIMING         debug  vk-replay
 VKB_NO_PIPELINE_CACHE  debug
-VKB_NO_RTBUILD         ab     drop the ray-tracing structure builder: in vk-replay (recordings use the recording arena, where the builder does not work yet), and live (its pipelines go on the skip list, for cards where its programs cost seconds a frame)
+VKB_NO_RTBUILD         ab     1 = the ray-tracing structure builder's pipelines go on the skip list (for cards where its programs cost seconds a frame; lit interiors need the builder, live.rs)
 VKB_PEEK               debug
 VKB_POOL_TRIM_MS       debug runtime  command pool trim interval in ms; 0 = every retire (stress repro of the m2 device loss, residency.rs)
 VKB_DBUF0_SENTINEL     debug  1 = keep the old resource descriptor buffer after the move to BAR, storage bindings -> a canary checked once a second (m2 device-loss test, desccheck.rs)
 VKB_REC_THREADS        tune runtime   threads that record taped lists into Vulkan; 1 = every command on the renderer (tape.rs)
 VKB_PIPE_WAIT_MS       tune   how long a draw waits for its pipeline before it is left out (default 60000; short: frames keep coming on a cold cache, pipewait.rs)
-VKB_PIPE_THREADS       tune   pipeline workers during play (default 3; all cores but two while waiting or warming, pipejob.rs)
-VKB_PREAPPLY           debug  vk-replay
-VKB_PRESENT_CALL       ab     present target from Present, not from the barrier hint
-VKB_PROBE              debug  vk-replay
 VKB_PTRACE_ANY         debug  prctl(PR_SET_PTRACER_ANY) for eu-stack
-VKB_REFRESH_MB         tune
 VKB_REFRESH_MS         tune
-VKB_ROOT_VRAM          ab     t254/scratch in BAR VRAM (replay: no difference, one run)
 VKB_RTCHECK            path   structure check: builder stages, header changes, bad instances per frame, to this file (rtcheck.rs, struct-writer)
 VKB_RTCHECK_OPS        debug  <frames>[:<times>]: per-op frames once a structure header is none for two frames (rtcheck.rs)
 VKB_SHADER_STORE       path   shader store folder (default ~/.local/share/victory/shader-store; 0: no recording, no warm-up; shaderstore.rs)
 VKB_SKIP_FILE          debug  pipelines to skip
-VKB_STATS              debug  pipeline statistics query
-VKB_SYNC               ab     global / title-all instead of precise sync (sync-bug bisect)
 VKB_SYNC_OPS           debug  submit and wait per op: the only way to pin a hang
-VKB_TEST_SHADER        debug  vk-replay
 VKB_TEXTURE_ROOM       ab     texture budget (texture code)
 VKB_GTT_BUDGET_GB      ab     caps the GTT budget the texture line reads (streaming A/B)
-UMEM_BIND_COALESCE     ab runtime     0 = flush instead of replacing a pending bind of the same range (umem binds.rs)
 UMEM_BIND_MERGE        ab runtime     0 = one SparseMemoryBind per queued piece instead of merging adjacent ones (umem binds.rs)
 UMEM_LAZY_UNBIND       option KEPT USER OPTION (default off, opt-in for play when performance is needed; UMEM_STRICT=1 forces it off; never in debug, crash-hunt or gate runs): unview leaves the GPU binding in place for up to UMEM_LAZY_UNBIND_MS, a bind of the range in that time replaces it, else it is unbound then, and always before its chunk range is freed. Deviation: GPU reads of an unviewed range see the old page instead of faulting, stray GPU writes corrupt that page instead of faulting (hides faults like m2) (umem binds.rs, title-waits row 6s4)
 UMEM_LAZY_UNBIND_MS    tune   how long an unviewed range may stay bound on the GPU under UMEM_LAZY_UNBIND before the sender unbinds it (default 1000 ms; umem binds.rs, title-waits row 6s4)
 UMEM_STRICT            debug  1 = umem takes no shortcut that hides GPU faults: forces UMEM_LAZY_UNBIND off (umem binds.rs, title-waits row 6s4)
-VKB_FAULT_SITES        debug  time and fault counts of the renderer's reads of its own memory (selfread.rs)
-VKB_CLEAR_CONVERT      ab     0 = clear integer targets with float bits instead of vkd3d per-format values (sentinel A/B)
 VKB_TEXTURE_SWEEP      ab     texture sweep (texture code)
-VKB_TEX_LAZY           ab     vk-replay
-VKB_TEX_POLL           ab     texture polling (texture code)
 VKB_VRAM_COPY          ab     0 = no VRAM copies of title blocks the GPU only reads; 3 = study, wrong on purpose: buffers the GPU writes get copies too (default on where title memory is host memory: Windows; vkback vramcopy.rs, umem shadow.rs)
-VKB_TITLE_KIND         ab     title memory kind in the replay (+11% in GTT, one run)
 VKB_TRACE              debug
 VKB_TRANSLATE_DIR      path
-VKB_TRANSLATE_THREADS  tune
 VKB_WATCH              debug  ranges (may be empty); with it <shot>.watch arms ranges and per-op frames during a run (watch.rs)
 VKB_WATCHMEM           debug
 VKB_WATCH_BIND         debug
@@ -99,7 +72,6 @@ VKB_WATCH_ROOT_AT      debug  only ops with a root view at these addresses are s
 VKB_WATCH_ROOT_KB      debug  KiB saved at each root view / constant address of a watched op (dump.rs watch_roots, gi-chain)
 VKB_WATCH_SAVE         debug  save a watched op's bindless views and images (dump.rs watch_save, hair); root views and fault pages too (watch_roots, fault_report)
 VKB_WATCH_SHADER       debug
-VKB_WINDOW             tune   collect window
 UMEM_FAULT_LOG         debug  1 = a line for each fault in title memory that umem's handler passes on, with the recent mapping changes around its address (Windows, umem os.rs)
 UMEM_SHADOW_MB         tune   the VRAM that copies of read-only title blocks may take, in MiB (default 4096 on Windows, 0 elsewhere; 0 = no copies; umem shadow.rs)
 UMEM_TIMELINE          debug  1 = title memory mapping timeline: each hole a reader meets (texture fills, buffer views) is classed never mapped / after an unmap / race, with delays, in the stats line (umem timeline.rs, memtimeline)
@@ -110,6 +82,10 @@ UMEM_UNIX_SO           test   umem-test
 # VICTORY_SHADER_LOOP_LIMIT and the translator's other VICTORY_* switches are read in crates/victory-shader
 # (not walked here); its build.rs lists them (VICTORY_SHADER_SWITCHES) and each one's value keys
 # the shader cache through `translate-dir --fingerprint` (vkback shader.rs `cache_folder`).
+# crates/victory-hle is not walked either: its switches (VICTORY_DSP_CONVOLVE, VICTORY_DSP_GAIN,
+# VICTORY_XMA_DUMP, VICTORY_AUDIO_CAPTURE, ~40 more) stay outside this inventory. Owner, reason and
+# removal of the DSP pair are at their definitions in dsp.rs. Extending the walk to victory-hle and
+# listing its switches is its own change (the policy test fails on an entry nothing in ROOTS reads).
 
 # --- external and test
 CARGO_MANIFEST_DIR               external
@@ -122,7 +98,6 @@ MESA_VK_TRACE                    external  pipeline cache off under a trace
 XDG_CACHE_HOME                   external
 
 # --- crates/victory-gpu
-VICTORY_AB                               gpu
 VICTORY_ASK_NORESET                      gpu
 VICTORY_BVH_BOUNDS                       gpu
 VICTORY_BVH_FENCES                       gpu
@@ -177,3 +152,36 @@ VICTORY_WAVE_LOCAL                       gpu
 VICTORY_WAVE_OWN_BITS                    gpu
 VICTORY_WAVE_WIDE                        gpu
 VICTORY_WRITE_SITES                      gpu
+
+# --- crates/victory-hle (walked since the policy test's ROOTS includes it)
+# Listed so the walk sees them; most definitions give a reason but not yet an owner and a removal
+# condition (rule 2): each gets those or is removed (docs/TASKS.md, "victory-hle's switches in the toggle
+# inventory"; the `ab` ones first).
+VICTORY_AUDIO_CAPTURE     debug    audio recorder child process (audio/capture.rs)
+VICTORY_AUDIO_CAPTURE_OF  path     folder for the audio capture
+VICTORY_DSP_CONVOLVE      ab       computed DSP convolutions (0 = off; dsp.rs)
+VICTORY_DSP_GAIN          tune     scale of the computed convolutions (dsp.rs)
+VICTORY_DSTORAGE_HALF     debug    half the DirectStorage reads (probe)
+VICTORY_DSTORAGE_IO       tune     DirectStorage I/O count
+VICTORY_DSTORAGE_LOG      path     DirectStorage request log folder
+VICTORY_DSTORAGE_RETRIES  tune     DirectStorage retry count (default 12)
+VICTORY_DSTORAGE_TRACE    debug    DirectStorage trace level
+VICTORY_EFFICIENCY_MODE   mode     console efficiency mode (CPU scheduling)
+VICTORY_HOST_PADS         debug    host gamepads (off switch)
+VICTORY_IMAGE_WATCH       debug    image write watch list
+VICTORY_INPLACE_COMMIT    ab       in-place commit of title memory
+VICTORY_KEYS              test     scripted key presses (gameinput.rs)
+VICTORY_KEYS_FILE         path     live key-press file (gameinput.rs)
+VICTORY_MAP_LEAN          ab       lean page mapping
+VICTORY_MAP_THREADS       tune     page-mapping thread count
+VICTORY_ONE_PAD           debug    force one gamepad
+VICTORY_PORT_CONSTANTS    ab       port constants from the title (xmem.rs)
+VICTORY_PROCESS_PRIORITY  tune     title process priority (normal/0)
+VICTORY_RELAUNCHED_FROM   external set by our own relaunch (lifecycle.rs)
+VICTORY_SECTION_WINDOW    ab       section window for page mapping
+VICTORY_STREAM_NOTICE     debug    streaming notice
+VICTORY_STREAM_PRIORITY   tune     streaming thread priority
+VICTORY_TITLE_PRIORITIES  debug    title thread priorities (0 = off)
+VICTORY_UMEM_CPU_PROBE    debug    umem CPU write probe
+VICTORY_WALLS_TRACE       debug    security-walls trace level
+VICTORY_XMA_DUMP          path     XMA audio dump folder

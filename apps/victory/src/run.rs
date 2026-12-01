@@ -56,6 +56,9 @@ pub fn run(
     // (victory_gpu::unixgate).
     #[cfg(windows)]
     victory_loader::before_threads_end(victory_gpu::unixgate::close);
+    // The loader's detach-deadline exit needs the same gate closed, without logging (no heap/lock).
+    #[cfg(windows)]
+    victory_loader::before_end_process(victory_gpu::unixgate::close_no_alloc);
     let cfg = victory_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;

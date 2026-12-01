@@ -33,8 +33,8 @@ impl VulkanBackend {
 
     /// A barrier from everything recorded since the last one to every later command.
     pub(crate) fn barrier_since(&mut self, cb: vk::CommandBuffer) {
-        let (src, acc) = if self.narrow { self.since } else { (vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::MEMORY_READ) };
-        if self.narrow && !src.intersects(vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::ALL_COMMANDS) {
+        let (src, acc) = self.since;
+        if !src.intersects(vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::ALL_COMMANDS) {
             self.sync_stats.narrow_barriers += 1;
         }
         let b = [vk::MemoryBarrier2::default()
@@ -98,7 +98,7 @@ impl VulkanBackend {
             "op: clear" => self.clear_att.take().into_iter().collect(),
             _ => vec![],
         };
-        let continuing = class == "op: draw" && self.merge_pass && self.same_pass();
+        let continuing = class == "op: draw" && self.same_pass();
         if continuing {
             // Same pass: Vulkan keeps primitive order for attachment writes, as D3D12 does.
             self.sync_stats.merged_draws += 1;
@@ -106,20 +106,15 @@ impl VulkanBackend {
             self.sync_stats.attachment_barriers += 1;
             self.att_written.clear();
             self.end_pass(cb);
-            if self.narrow {
-                // Attachment to attachment (draws, clears): only the graphics/transfer stages.
-                let st = vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::ALL_TRANSFER;
-                let b = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(st)
-                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE | vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::SHADER_WRITE)
-                    .dst_stage_mask(st)
-                    .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
-                unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
-                self.sync_stats.barriers += 1;
-            } else {
-                self.sync_stats.barriers += 1;
-                self.barrier_all(cb);
-            }
+            // Attachment to attachment (draws, clears): only the graphics/transfer stages.
+            let st = vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::ALL_TRANSFER;
+            let b = [vk::MemoryBarrier2::default()
+                .src_stage_mask(st)
+                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE | vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(st)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+            unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
+            self.sync_stats.barriers += 1;
         }
         self.att_written.extend(atts);
         let (st, acc) = Self::class_scope(class);
@@ -142,7 +137,7 @@ impl VulkanBackend {
     pub(crate) fn inline_epoch(&mut self, cb: vk::CommandBuffer) {
         self.close_clamps();
         self.sync_stats.epochs += 1;
-        if !self.since.0.is_empty() || !self.narrow {
+        if !self.since.0.is_empty() {
             self.barrier_since(cb);
         }
         self.epoch_reads.clear();
@@ -177,7 +172,7 @@ impl VulkanBackend {
             self.vk.end(body);
             // An empty epoch with nothing to copy or clamp needs no prologue: the next one's barrier
             // covers everything recorded since the last barrier (`since`).
-            if body_ops == 0 && copies.is_empty() && clamps.is_empty() && self.narrow {
+            if body_ops == 0 && copies.is_empty() && clamps.is_empty() {
                 self.sync_stats.skipped_prologues += 1;
                 self.ended.push(body);
             } else {
@@ -186,7 +181,7 @@ impl VulkanBackend {
                 self.cb_gen += 1;
                 self.mark(pro, "sync: epoch prologue (barriers, descriptor copies, clamps)");
                 // Prologue k runs after body k-1: order it (and earlier unsynchronised work) first.
-                let ran = !self.since.0.is_empty() || !self.narrow;
+                let ran = !self.since.0.is_empty();
                 if ran {
                     self.barrier_since(pro);
                 }

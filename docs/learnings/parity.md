@@ -32,6 +32,7 @@ for it. vkback must now do that work itself. Update a row in the same commit tha
   - **flat blocks:** depth bounds (1), stencil SRVs (2), the stencil twin (3);
   - **hair:** interlock (5), alpha to coverage (6), restart (10);
   - **glyphs:** A8 and component swizzles (4), GPU writes that never dirty textures (7).
+    A8 is fixed (a8-unorm.md, 2026-11-30): A8_UNORM_KHR without swizzle, as vkd3d-proton.
 - History: almost all victory-gpu texture, resource and descriptor code arrived in the fxceless squash
   **578d459c**, so most rows have no per-mechanism commit. The run named is the one in the code comment
   (fxceless run numbers). Rows from upstream name the upstream commit.
@@ -106,7 +107,7 @@ for it. vkback must now do that work itself. Update a row in the same commit tha
   | slot is not a view | 29/72k/1.4M | constant-like words in the heap (`[3f800000, 0, 0]`) | nulled as D3D12; expected |
   | buffer view of address 0 (null) | 1/75k/79k | `slot N len 0` | mirrored (victory-gpu null) |
   | pipeline skipped (structure builder) | 4.8k/21k/34k | 26 pipelines | VKB_NO_RTBUILD, known |
-  | census: depth view stand-in format | 2.7k/11.5k/11.5k | 8 pipelines, D16S8 | diagnostic, 0 real mismatches |
+  | census: depth view stand-in format | 2.7k/11.5k/11.5k | 8 pipelines, D16S8 | diagnostic, 0 real mismatches; census removed 2026-12-01 (issue #125) |
   | buffer view shorter than one element after the cut | 42/239/244 | `0xd9xxxxx+0x0` zero-length views | nulled; as victory-gpu `buffer_view_ok` (count 0) |
   | texture upload from memory umem does not back (staged) | 42/180/180 | 3 (the hair tables) | done (textures-5) |
   | buffer view over memory that is not committed | 1/147/212 | only `(made aside)` | **unexamined: descjob.rs hides them** |
@@ -432,7 +433,7 @@ greenfield/parity-pipe: counts per 5 s in the prison cell after the cutscene ski
 | Uploads from D3D12 heaps | resource.rs `create_heap` → `Memory::new` | lib.rs:5547 "texture upload of unknown resources" (~5.8k/run) | missing (heap-umem.patch prepared) | textures-garbled.md round 2 | Small uploads and query results lost (rank 8) |
 | Self-copy over one memory skipped | list.rs ~930 | separate images | not needed | run 205 | n/a |
 | Reserved resources, UpdateTileMappings | tiles.rs | base-level images | different (textures-garbled.md round 2 §3); title makes no reserved resources | runs 188/189 | n/a |
-| Residency line, idle let-go, target reserve | resource.rs:1740, 2098, 1789 | residency.rs:39-100 (+ GTT line) | mirrored | 578d459c | n/a |
+| Residency line, idle let-go, target reserve | resource.rs:1740, 2098, 1789; `evict_unused` takes the free bytes of the texture heaps off the card's use (`placement::free_bytes`) | residency.rs `over_line`, `past_line`: both lines take the free bytes of their own heap's arena blocks off its use (the D3D12 path has no GTT line) | mirrored | 578d459c, tex-letgo.md | n/a |
 | Command buffer memory | vkd3d command.c:2506-2545 (pool per allocator, reset, recycled handles capped at 256) | one pool; `trim_pool` once a second (residency.rs); setup buffers reset and reused, 8 kept (submit.rs `VKB_SETUP_RECYCLE`, image-create 74614e012) | different (vkback owns one pool for the run) | 26bb00e6, vram.md | VRAM fills with recycled command streams |
 | Host-copy plumbing (inplace, land, safecopy, titlewrite, copystat, upload, texture/ahead) | those files | umem in place | not needed (upload.rs's 40-bit rule still runs PE-side, unverified for vkback) | record-1, faults-1 | n/a |
 | Typeless/sRGB views | resource.rs:600-655 | MUTABLE_FORMAT lib.rs:1743, 3897 | mirrored (BC images lack BLOCK_TEXEL_VIEW_COMPATIBLE; need unverified) | 578d459c | n/a |

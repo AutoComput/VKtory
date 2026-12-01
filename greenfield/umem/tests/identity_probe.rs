@@ -9,7 +9,7 @@ use umem::*;
 struct Got { mem: vk::DeviceMemory, buf: vk::Buffer, da: u64, fd: i32 }
 
 /// Allocate exportable (or imported from fd) memory with a requested opaque address.
-unsafe fn alloc_at(h: &Harness, kind: Kind, size: u64, want: u64, import_fd: Option<i32>) -> std::result::Result<Got, String> {
+fn alloc_at(h: &Harness, kind: Kind, size: u64, want: u64, import_fd: Option<i32>) -> std::result::Result<Got, String> {
     let d = h.mem.device();
     let ty = h.mem.memory_type(kind).unwrap();
     let mut flags = vk::MemoryAllocateFlagsInfo::default()
@@ -19,26 +19,39 @@ unsafe fn alloc_at(h: &Harness, kind: Kind, size: u64, want: u64, import_fd: Opt
     let mut imp = vk::ImportMemoryFdInfoKHR::default().handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
     let mut info = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty)
         .push_next(&mut flags).push_next(&mut cap);
-    if let Some(fd) = import_fd { imp = imp.fd(libc::dup(fd)); info = info.push_next(&mut imp); } else { info = info.push_next(&mut exp); }
-    let mem = d.allocate_memory(&info, None).map_err(|e| format!("allocate: {e:?}"))?;
+    if let Some(fd) = import_fd {
+        // SAFETY: the caller's fd is owned by `alloc_at` from here; `free` closes it.
+        imp = imp.fd(unsafe { libc::dup(fd) });
+        info = info.push_next(&mut imp);
+    } else { info = info.push_next(&mut exp); }
+    // SAFETY: `info` names a supported type and the export/import chains live until this returns.
+    let mem = unsafe { d.allocate_memory(&info, None) }.map_err(|e| format!("allocate: {e:?}"))?;
     let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
     let mut bcap = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(want);
-    let buf = d.create_buffer(&vk::BufferCreateInfo::default().size(size)
+    // SAFETY: `ext` and `bcap` name enabled features and live until the call returns.
+    let buf = unsafe { d.create_buffer(&vk::BufferCreateInfo::default().size(size)
         .flags(vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY)
         .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
-        .push_next(&mut ext).push_next(&mut bcap), None).map_err(|e| format!("buffer: {e:?}"))?;
-    d.bind_buffer_memory(buf, mem, 0).map_err(|e| format!("bind: {e:?}"))?;
-    let da = d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
+        .push_next(&mut ext).push_next(&mut bcap), None) }.map_err(|e| format!("buffer: {e:?}"))?;
+    // SAFETY: `mem` was made for this buffer's type and neither handle is bound yet.
+    unsafe { d.bind_buffer_memory(buf, mem, 0) }.map_err(|e| format!("bind: {e:?}"))?;
+    // SAFETY: the buffer was created with the device-address capture-replay flag.
+    let da = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
     let fdx = ash::khr::external_memory_fd::Device::new(h.mem.instance(), d);
     let fd = if import_fd.is_none() {
-        fdx.get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(mem).handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)).unwrap()
+        // SAFETY: `mem` was allocated with the DMA_BUF export flag.
+        unsafe { fdx.get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(mem).handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)) }.unwrap()
     } else { -1 };
     Ok(Got { mem, buf, da, fd })
 }
-unsafe fn free(h: &Harness, g: &Got) {
-    h.mem.device().destroy_buffer(g.buf, None);
-    h.mem.device().free_memory(g.mem, None);
-    if g.fd >= 0 { libc::close(g.fd); }
+fn free(h: &Harness, g: &Got) {
+    // SAFETY: `g` came from `alloc_at` and the test's scope has finished using it.
+    unsafe { h.mem.device().destroy_buffer(g.buf, None) };
+    unsafe { h.mem.device().free_memory(g.mem, None) };
+    if g.fd >= 0 {
+        // SAFETY: the fd is owned by `g` and has not been closed yet.
+        unsafe { libc::close(g.fd) };
+    }
 }
 
 const BIAS: u64 = 0xffff_a000_0000_0000;

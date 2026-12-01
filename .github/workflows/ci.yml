@@ -1,0 +1,87 @@
+name: CI
+
+# What the project ships, on Linux: the build a run uses
+# (tools/build.sh: the PE via cargo-xwin, vkback-unix, vk-store, translate-dir, rect-gs), clippy
+# without warnings in every workspace, and the native tests. No GPU: the tests here need none.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_XWIN_VERSION: 0.24.1
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      # glslc: vkback's build.rs. clang, lld, llvm: cargo-xwin's C compiler, linker and archiver for
+      # the Windows side.
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends glslc clang lld llvm
+
+      # The version, target and components pinned in rust-toolchain.toml.
+      - name: Rust
+        run: rustup toolchain install
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-xwin@${{ env.CARGO_XWIN_VERSION }}
+
+      # The Windows SDK and CRT cargo-xwin downloads (several hundred MB).
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/cargo-xwin
+          key: xwin-${{ env.CARGO_XWIN_VERSION }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            greenfield -> target
+            greenfield/wine -> target
+            greenfield/vkback/translate -> target
+
+      # The same script a player builds with; the example configuration is enough to build.
+      - name: Build (tools/build.sh)
+        run: |
+          cp tools/vktory.example.conf vktory.conf
+          tools/build.sh "$RUNNER_TEMP/bin"
+
+      # The PE side is checked as it ships: build.sh builds it with the diagnostics feature.
+      - name: Clippy, PE side
+        run: cargo xwin clippy --workspace --all-targets --all-features --target x86_64-pc-windows-msvc --locked -- -D warnings
+      - name: Clippy, native crates of the root workspace
+        run: cargo clippy -p victory-shader -p victory-formats -p victory-core -p xtask --all-targets --locked -- -D warnings
+      - name: Clippy, greenfield
+        working-directory: greenfield
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Clippy, greenfield/wine
+        working-directory: greenfield/wine
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Clippy, translate
+        working-directory: greenfield/vkback/translate
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # xtask's tests include the asset policy (repository_passes_policy) and lint_tables_match.
+      - name: Tests, root workspace
+        run: cargo test -p victory-shader -p victory-formats -p victory-core -p xtask --locked
+      - name: Tests, greenfield
+        working-directory: greenfield
+        run: |
+          cargo test -p umem -p frame -p vkback --lib --locked
+          cargo test -p vkback --test policy --locked

@@ -109,13 +109,19 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
     /// A compute program's threads in a group.
+    // D3D12-path state the vkback route does not read; goes with TASKS.md "Slim victory-gpu".
+    #[allow(dead_code)]
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
+    // D3D12-path state the vkback route does not read; goes with TASKS.md "Slim victory-gpu".
+    #[allow(dead_code)]
     pub(crate) stores: bool,
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
+    // D3D12-path state the vkback route does not read; goes with TASKS.md "Slim victory-gpu".
+    #[allow(dead_code)]
     pub(crate) picks: std::sync::atomic::AtomicU8,
 }
 
@@ -356,10 +362,10 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 /// the shader count (u32), each shader's stage and container (u32 length
 /// and bytes each), then whether there is a graphics state (u8) and its
 /// bytes (u32 length first).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 struct PipelineArgs<'a>(&'a [Arc<Shader>], Option<&'a host::GraphicsState>);
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 impl crate::record::Arg for PipelineArgs<'_> {
     fn put(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&(self.0.len() as u32).to_le_bytes());
@@ -388,9 +394,9 @@ fn hand_out(
     out: *mut This,
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::deserialize::created(&shaders);
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     let _creation = crate::record::creation!(
         crate::record::Entry::CreatePipeline,
         std::ptr::null::<()>(),
@@ -415,7 +421,7 @@ fn hand_out(
     let r = object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out);
     // Live (vkback): the builder decision goes with the pipeline, so vkback mirrors it exactly
     // (synchronous, in-process, failing open) instead of deciding again.
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     if !out.is_null() {
         // SAFETY: `hand_out` wrote the pipeline (or null) to `out`.
         let made = unsafe { *out } as u64;

@@ -14,7 +14,7 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 pub(crate) mod copied;
 #[cfg(windows)]
 pub(crate) mod range;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) mod sent;
 mod views;
 pub(crate) use views::*;
@@ -67,7 +67,7 @@ pub(crate) struct Heap {
     #[cfg(windows)]
     written: Option<crate::watch::Tracked>,
     /// Shader-visible heaps: what went to vkback ([`sent`]).
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     sent: Option<sent::SentSlots>,
 }
 
@@ -125,11 +125,11 @@ fn mirror(handle: u64) {
     // Renderer port #2: its record is looked at again with the title's own.
     crate::port_descriptors::mark(handle);
     // To vkback now.
-    #[cfg(feature = "diagnostics")]
+    #[cfg(windows)]
     if let Some(sent) = &heap.sent {
         sent.send(index, handle);
     }
-    #[cfg(not(feature = "diagnostics"))]
+    #[cfg(not(windows))]
     let _ = index;
 }
 
@@ -179,7 +179,7 @@ pub(crate) extern "system" fn create_rtv(
     desc: *const [u32; 6],
     handle: u64,
 ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::CreateRtv, _this, resource, crate::record::Bytes::of(desc, 1), handle);
     if handle == 0 {
         return;
@@ -203,7 +203,7 @@ pub(crate) extern "system" fn create_dsv(
     desc: *const [u32; 6],
     handle: u64,
 ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::CreateDsv, this, resource, crate::record::Bytes::of(desc, 1), handle);
     create_rtv(this, resource, desc, handle);
     if handle != 0 {
@@ -291,7 +291,7 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(windows)]
         live_forget(i, views.list[i as usize].1);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
@@ -321,7 +321,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
 /// for views of memory placed as a texture, nor for buffer views that do not start on 4 bytes
 /// (vkback copies their bytes at the first read in each sync epoch, vkback `exact.rs`, so it must
 /// see every read; with the dedupe only the list's first op got a fresh copy).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn slot_dedupable(words: [u32; 3]) -> bool {
     let [tag, i, generation] = words;
     if tag != VIEW_TAG {
@@ -357,7 +357,7 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 /// `CreateConstantBufferView` with a null description. Leaving the slot
 /// untouched would keep a stale view active.
 pub(crate) extern "system" fn create_cbv(_this: This, desc: *const [u32; 4], handle: u64) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::CreateCbv, _this, crate::record::Bytes::of(desc, 1), handle);
     let view = match words(desc) {
         Some([lo, hi, size, _]) => {
@@ -376,7 +376,7 @@ pub(crate) extern "system" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::CreateSrv, _this, resource, crate::record::Bytes::of(desc, 1), handle);
     record(handle, View::Shader(resource as usize, words(desc)));
 }
@@ -389,7 +389,7 @@ pub(crate) extern "system" fn create_uav(
     desc: *const [u32; 10],
     handle: u64,
 ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::CreateUav, _this, resource, counter, crate::record::Bytes::of(desc, 1), handle);
     let view = View::Unordered(resource as usize, counter as usize, words(desc));
     record(handle, view);
@@ -404,7 +404,7 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::CreatePlacedSrv, _this, crate::record::Bytes::of(resource, 1), crate::record::Bytes::of(desc, 1), handle);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         record(handle, View::Placed(false, resource, desc));
@@ -417,7 +417,7 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::CreatePlacedUav, _this, crate::record::Bytes::of(resource, 1), crate::record::Bytes::of(desc, 1), handle);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         record(handle, View::Placed(true, resource, desc));
@@ -426,7 +426,7 @@ pub(crate) extern "system" fn create_placed_uav(
 
 /// Device method.
 pub(crate) extern "system" fn create_sampler(_this: This, desc: *const [u32; 13], handle: u64) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::CreateSampler, _this, crate::record::Bytes::of(desc, 1), handle);
     if let Some(desc) = words(desc) {
         record(handle, View::Sampler(desc));
@@ -435,7 +435,7 @@ pub(crate) extern "system" fn create_sampler(_this: This, desc: *const [u32; 13]
 
 /// Device method 0x1e8.
 pub(crate) extern "system" fn create_sampler_x(_this: This, desc: *const [u32; 27], handle: u64) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::CreateSamplerX, _this, crate::record::Bytes::of(desc, 1), handle);
     if let Some(desc) = words(desc) {
         record(handle, View::ConsoleSampler(desc));
@@ -444,7 +444,7 @@ pub(crate) extern "system" fn create_sampler_x(_this: This, desc: *const [u32; 2
 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_this: This, count: u32, dst: u64, src: u64, kind: u32) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::CopyDescriptorsSimple, _this, count, dst, src, kind);
     let Some(step) = increment(kind).map(u64::from) else {
         return;
@@ -481,7 +481,7 @@ pub(crate) extern "system" fn copy(
     src_sizes: *const u32,
     kind: u32,
 ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::CopyDescriptors, _this, dst_ranges, crate::record::Bytes::of(dst_starts, dst_ranges as usize), crate::record::Bytes::of(dst_sizes, dst_ranges as usize), src_ranges, crate::record::Bytes::of(src_starts, src_ranges as usize), crate::record::Bytes::of(src_sizes, src_ranges as usize), kind);
     let Some(step) = increment(kind) else {
         return;
@@ -531,7 +531,7 @@ pub(crate) extern "system" fn create_heap(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     // The description with the placement slot after it (read below as a
     // hint): a heap placed in title memory replays at the same address.
     let _creation = crate::record::creation!(crate::record::Entry::CreateDescriptorHeap, _this, out, crate::record::Bytes(desc_ptr.cast(), size_of::<HeapDesc>() + size_of::<Placement>()), crate::record::Bytes::of(iid, 1));
@@ -564,7 +564,7 @@ pub(crate) extern "system" fn create_heap(
         }
     };
     // The renderer learns where the heap is from the creation's addresses.
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     if !placed {
         crate::record::noted(start);
     }
@@ -579,12 +579,12 @@ pub(crate) extern "system" fn create_heap(
         written: (placed && visible)
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(windows)]
         sent: visible.then(|| sent::SentSlots::new(desc.count)),
     });
     // A placed heap without a write watch would have only its creations and copies
     // sent; the bytes the title copies in (`sync_heaps`) would go unseen.
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     if heap.sent.is_some() && placed && heap.written.is_none() {
         tracing::warn!(start = format_args!("{start:#x}"), size, "standalone: a placed shader-visible heap without a write watch; records the title copies in are not sent to vkback");
     }
@@ -634,6 +634,49 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::DESCRIPTOR_HEAP);
+
+/// One view as the live view table sends it (`ViewEntry`): a kind byte, then its fields.
+#[cfg(windows)]
+fn put_view(out: &mut Vec<u8>, view: &View) {
+    let put = |out: &mut Vec<u8>, w: u32| out.extend_from_slice(&w.to_le_bytes());
+    let words = |out: &mut Vec<u8>, ws: &[u32]| ws.iter().for_each(|w| out.extend_from_slice(&w.to_le_bytes()));
+    match view {
+        View::Constant(a, s) => { out.push(0); out.extend_from_slice(&a.to_le_bytes()); put(out, *s); }
+        View::Shader(r, d) => { out.push(1); out.extend_from_slice(&(*r as u64).to_le_bytes()); out.push(u8::from(d.is_some())); words(out, &d.unwrap_or_default()); }
+        View::Unordered(r, c, d) => { out.push(2); out.extend_from_slice(&(*r as u64).to_le_bytes()); out.extend_from_slice(&(*c as u64).to_le_bytes()); out.push(u8::from(d.is_some())); words(out, &d.unwrap_or_default()); }
+        View::Sampler(d) => { out.push(3); words(out, d); }
+        View::ConsoleSampler(d) => { out.push(4); words(out, d); }
+        View::Placed(u, r, d) => { out.push(5); out.push(u8::from(*u)); words(out, r); words(out, d); }
+    }
+}
+
+/// Live: entry `i` now holds `view` at `generation` (called under the table's lock).
+#[cfg(windows)]
+fn live_entry(i: u32, generation: u32, view: &View) {
+    use crate::record::{Arg, Bytes, Entry};
+    let mut b = Vec::with_capacity(64);
+    put_view(&mut b, view);
+    let bytes = Bytes(b.as_ptr(), b.len());
+    crate::record::view_table(Entry::ViewEntry, &[&i as &dyn Arg, &generation, &bytes]);
+}
+
+/// Live: shape number `at` is `shape` (called under the table's lock).
+#[cfg(windows)]
+fn live_shape(at: u32, (unordered, resource, rest): &Shape) {
+    use crate::record::{Arg, Bytes, Entry};
+    let mut b = Vec::with_capacity(1 + 28 * 4);
+    b.push(u8::from(*unordered));
+    resource.iter().chain(rest.iter()).for_each(|w| b.extend_from_slice(&w.to_le_bytes()));
+    let bytes = Bytes(b.as_ptr(), b.len());
+    crate::record::view_table(Entry::ViewShape, &[&at as &dyn Arg, &bytes]);
+}
+
+/// Live: entry `i` was freed; records naming it at an older generation are stale.
+#[cfg(windows)]
+fn live_forget(i: u32, generation: u32) {
+    use crate::record::{Arg, Entry};
+    crate::record::view_table(Entry::ViewForget, &[&i as &dyn Arg, &generation]);
+}
 
 #[cfg(test)]
 mod tests {
@@ -887,47 +930,4 @@ mod tests {
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
     }
-}
-
-/// One view as the live view table sends it (`ViewEntry`): a kind byte, then its fields.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn put_view(out: &mut Vec<u8>, view: &View) {
-    let put = |out: &mut Vec<u8>, w: u32| out.extend_from_slice(&w.to_le_bytes());
-    let words = |out: &mut Vec<u8>, ws: &[u32]| ws.iter().for_each(|w| out.extend_from_slice(&w.to_le_bytes()));
-    match view {
-        View::Constant(a, s) => { out.push(0); out.extend_from_slice(&a.to_le_bytes()); put(out, *s); }
-        View::Shader(r, d) => { out.push(1); out.extend_from_slice(&(*r as u64).to_le_bytes()); out.push(u8::from(d.is_some())); words(out, &d.unwrap_or_default()); }
-        View::Unordered(r, c, d) => { out.push(2); out.extend_from_slice(&(*r as u64).to_le_bytes()); out.extend_from_slice(&(*c as u64).to_le_bytes()); out.push(u8::from(d.is_some())); words(out, &d.unwrap_or_default()); }
-        View::Sampler(d) => { out.push(3); words(out, d); }
-        View::ConsoleSampler(d) => { out.push(4); words(out, d); }
-        View::Placed(u, r, d) => { out.push(5); out.push(u8::from(*u)); words(out, r); words(out, d); }
-    }
-}
-
-/// Live: entry `i` now holds `view` at `generation` (called under the table's lock).
-#[cfg(all(windows, feature = "diagnostics"))]
-fn live_entry(i: u32, generation: u32, view: &View) {
-    use crate::record::{Arg, Bytes, Entry};
-    let mut b = Vec::with_capacity(64);
-    put_view(&mut b, view);
-    let bytes = Bytes(b.as_ptr(), b.len());
-    crate::record::view_table(Entry::ViewEntry, &[&i as &dyn Arg, &generation, &bytes]);
-}
-
-/// Live: shape number `at` is `shape` (called under the table's lock).
-#[cfg(all(windows, feature = "diagnostics"))]
-fn live_shape(at: u32, (unordered, resource, rest): &Shape) {
-    use crate::record::{Arg, Bytes, Entry};
-    let mut b = Vec::with_capacity(1 + 28 * 4);
-    b.push(u8::from(*unordered));
-    resource.iter().chain(rest.iter()).for_each(|w| b.extend_from_slice(&w.to_le_bytes()));
-    let bytes = Bytes(b.as_ptr(), b.len());
-    crate::record::view_table(Entry::ViewShape, &[&at as &dyn Arg, &bytes]);
-}
-
-/// Live: entry `i` was freed; records naming it at an older generation are stale.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn live_forget(i: u32, generation: u32) {
-    use crate::record::{Arg, Entry};
-    crate::record::view_table(Entry::ViewForget, &[&i as &dyn Arg, &generation]);
 }

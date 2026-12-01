@@ -199,7 +199,7 @@ fn frames_with_regs(thread: HANDLE) -> (Vec<u64>, Vec<[u64; 8]>, (i32, i32, usiz
 fn peek(at: u64) -> Option<u64> {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if at < 0x10000 || at % 8 != 0 {
+    if at < 0x10000 || !at.is_multiple_of(8) {
         return None;
     }
     let mut v = 0u64;

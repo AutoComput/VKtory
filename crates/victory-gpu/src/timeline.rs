@@ -18,27 +18,27 @@
 //! - the card: when each submission began and ended on it (timestamps).
 //!
 //! Without the variable nothing is wrapped and a span is one load of a
-//! flag; a build without `diagnostics` has nothing of it.
+//! flag; native builds have nothing of it.
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod hooks;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod record;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod report;
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub use hooks::import;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub use record::{Span, span};
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) use record::{polled, presented, title_thread, told};
 
 /// A span of ours: from where it is made until it is dropped.
-#[cfg(not(all(windows, feature = "diagnostics")))]
+#[cfg(not(windows))]
 pub struct Span;
 
-#[cfg(not(all(windows, feature = "diagnostics")))]
+#[cfg(not(windows))]
 impl Span {
     /// The span ends here and another begins.
     #[inline(always)]
@@ -50,7 +50,7 @@ impl Span {
 }
 
 /// A span named `name`.
-#[cfg(not(all(windows, feature = "diagnostics")))]
+#[cfg(not(windows))]
 #[inline(always)]
 pub fn span(_name: &'static str) -> Span {
     Span

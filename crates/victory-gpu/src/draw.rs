@@ -247,7 +247,6 @@ impl State {
     /// of (`USER_VIEW_ADDRESS`).
     /// `seen`: the list's epoch; a constant-buffer table this list read before with the same
     /// contents since its last change is left out (as `tables` makes it once, `fresh_tables`).
-    #[cfg(feature = "diagnostics")]
     fn reads(&mut self, p: &HostPipeline, compute: bool) -> (Vec<u64>, Vec<u64>) {
         let seen = Some(self.epoch);
         let mut out = Vec::new();

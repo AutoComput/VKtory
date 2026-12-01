@@ -78,9 +78,6 @@ entries! {
 }
 
 impl Entry {
-    pub fn is_draw(self) -> bool {
-        matches!(self, Entry::Draw | Entry::DrawIndexed)
-    }
     pub fn is_dispatch(self) -> bool {
         matches!(self, Entry::Dispatch | Entry::DispatchX | Entry::DispatchMesh | Entry::DispatchMeshX)
     }

@@ -429,9 +429,7 @@ name = "vicrec"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "libc",
  "lz4_flex",
- "windows-sys",
 ]
 
 [[package]]

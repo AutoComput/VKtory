@@ -4,7 +4,8 @@ Performance and picture work is measured in a few fixed scenes, so numbers from 
 be compared. Saves are not part of the repository: they are your own game data (and can carry console account
 identifiers). Make your own save at the spot described and keep a copy of it; before a measurement run, restore that copy into
 the title's save folder inside the Proton prefix (`VKTORY_PREFIX` in `tools/vktory.example.conf`) and load it, so
-every run starts from the same point. (A save-restore helper is a welcome contribution, see `docs/TASKS.md`.)
+every run starts from the same point. `tools/save.sh` keeps named copies, and `play.sh` with `VKTORY_SAVE=<name>` starts a run from one
+(`docs/tools.md`, "Save points").
 
 Every run: warm shader caches (run the scene once after any translator change and ignore that run), the same
 window mode, nothing else heavy on the machine. Compare builds with interleaved runs (A, B, A, B), never with one run

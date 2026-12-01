@@ -262,7 +262,7 @@ impl VulkanBackend {
                 }
             }
             let mut v: Vec<_> = ind.into_iter().collect();
-            v.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+            v.sort_by_key(|e| std::cmp::Reverse(e.1 .1));
             out.push(format!("gpuprof indirect: {} ops", self.prof_indirect.len()));
             for ((p, code), (n, sum, max, w)) in v.into_iter() {
                 let sh: Vec<String> = self.pipelines.get(&p).map(|i| i.shaders.iter().map(|(st, x)| format!("{st} {}", self.cfg.shaders.get(*x as usize).map_or("?", |s| &s.1[..8.min(s.1.len())]))).collect()).unwrap_or_default();

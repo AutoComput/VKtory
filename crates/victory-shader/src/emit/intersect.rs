@@ -24,7 +24,8 @@
 //! ```
 //!
 //! Each lane reads only the dwords its node's kind needs: 28 for a 32-bit
-//! box node, 16 for a 16-bit one, 10 for a triangle.
+//! box node, 16 for a 16-bit one, 16 (the whole 64 bytes) for a triangle, in
+//! one run of loads (`docs/learnings/bvh-node-read.md`).
 
 use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
 use crate::bvh;
@@ -470,15 +471,35 @@ impl<'a> Lower<'a> {
         ids
     }
 
+    /// The three words of vertex `vertex` (0-4) of a triangle node read whole
+    /// (`docs/learnings/bvh-node-read.md`). Five candidates at most, so four
+    /// selects a component; the bytes are the ones a per-lane load would read.
+    fn whole_node_vertex(&mut self, words: &[V], vertex: V) -> Vec<V> {
+        let c = self.cur;
+        let mut out = [words[0], words[1], words[2]];
+        for v in 1..5usize {
+            let which = self.s.m.i32(v as u32);
+            let same = self.s.m.cmp(c, pred::EQ, vertex, which);
+            for (k, o) in out.iter_mut().enumerate() {
+                *o = self.s.m.select(c, same, words[3 * v + k], *o);
+            }
+        }
+        out.to_vec()
+    }
+
     /// The triangle test ([`bvh::triangle`] of [`bvh::triangle_vertices`]):
     /// four result dwords, made in the current block.
     fn bvh_triangle(&mut self, at: NodeAt, kind: V, ray: &Ray) -> [V; 4] {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        // The node's 16 dwords once, contiguous: one run of loads instead of
+        // the id dword and each vertex at its own per-lane offset. The same 64
+        // bytes, so the same answer (`docs/learnings/bvh-node-read.md`).
+        let whole = self.bvh_node_words(at, None, 0, 16);
         // The triangle's byte of the dword at byte 60: which of its
         // vertices barycentric I and J weigh.
-        let id = self.bvh_node_words(at, None, 60, 1)[0];
-        let (k2, k3, k12, k15) = (k(self, 2), k(self, 3), k(self, 12), k(self, 15));
+        let id = whole[15];
+        let (k2, k3, k15) = (k(self, 2), k(self, 3), k(self, 15));
         let shift = self.s.m.bin(c, Bin::Shl, kind, k3);
         let id = self.s.m.bin(c, Bin::LShr, id, shift);
         let i = self.s.m.bin(c, Bin::And, id, k3);
@@ -503,8 +524,7 @@ impl<'a> Lower<'a> {
             let nibble = self.s.m.bin(c, Bin::Shl, n, k2);
             let vertex = self.s.m.bin(c, Bin::LShr, map, nibble);
             let vertex = self.s.m.bin(c, Bin::And, vertex, k15);
-            let byte = self.s.m.bin(c, Bin::Mul, vertex, k12);
-            let words = self.bvh_node_words(at, Some(byte), 0, 3);
+            let words = self.whole_node_vertex(&whole, vertex);
             // Relative to the ray's origin.
             let r: Vec<V> = (0..3)
                 .map(|a| {

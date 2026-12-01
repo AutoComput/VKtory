@@ -1,6 +1,13 @@
 # Files over the 1,500-line limit (AGENTS.md rule 4, tests excluded), each with its line count
 # when listed: COUNT PATH. Checked by greenfield/vkback/tests/policy.rs: a listed file fails when
 # it grows past its count, any other file when it passes 1,500. Lower a count when a file
-# shrinks, drop the line when it is under the limit. Split by responsibility when touched.
- 4364 greenfield/vkback/src/lib.rs
- 2447 crates/victory-gpu/src/watch.rs
+# shrinks, drop the line when it is under the limit.
+# Two kinds of entry:
+# - COUNT PATH: debt. The file holds several responsibilities; split them into their own files
+#   (moving lines around to get under a count is not a split). Never raise its count.
+# - COUNT PATH -- reason: an exception. One responsibility that is too large to split, with the
+#   reason it cannot be split; the maintainer approves each one.
+ 4254 greenfield/vkback/src/lib.rs
+ 2417 crates/victory-gpu/src/watch.rs
+ 2521 crates/victory-hle/src/modules/xmem.rs
+ 1820 crates/victory-hle/src/modules/dstorage.rs

@@ -15,17 +15,17 @@ use frame::backend::TargetRef;
 pub(crate) fn color_value(fmt: vk::Format, c: [f32; 4]) -> vk::ClearColorValue {
     use vk::Format as F;
     let uint_max = match fmt {
-        F::R8_UINT | F::R8G8_UINT | F::R8G8B8_UINT | F::R8G8B8A8_UINT => Some(u32::from(u8::MAX)),
-        F::R16_UINT | F::R16G16_UINT | F::R16G16B16_UINT | F::R16G16B16A16_UINT => Some(u32::from(u16::MAX)),
-        F::R32_UINT | F::R32G32_UINT | F::R32G32B32_UINT | F::R32G32B32A32_UINT | F::A2B10G10R10_UINT_PACK32 | F::A2R10G10B10_UINT_PACK32 | F::B8G8R8A8_UINT => Some(u32::MAX),
+        F::R8_UINT | F::R8G8_UINT | F::R8G8B8A8_UINT => Some(u32::from(u8::MAX)),
+        F::R16_UINT | F::R16G16_UINT | F::R16G16B16A16_UINT => Some(u32::from(u16::MAX)),
+        F::R32_UINT | F::R32G32_UINT | F::R32G32B32_UINT | F::R32G32B32A32_UINT | F::A2B10G10R10_UINT_PACK32 => Some(u32::MAX),
         _ => None,
     };
     if let Some(max) = uint_max {
         return vk::ClearColorValue { uint32: c.map(|v| to_uint(v, max)) };
     }
     let sint = match fmt {
-        F::R8_SINT | F::R8G8_SINT | F::R8G8B8_SINT | F::R8G8B8A8_SINT => Some((i32::from(i8::MIN), i32::from(i8::MAX))),
-        F::R16_SINT | F::R16G16_SINT | F::R16G16B16_SINT | F::R16G16B16A16_SINT => Some((i32::from(i16::MIN), i32::from(i16::MAX))),
+        F::R8_SINT | F::R8G8_SINT | F::R8G8B8A8_SINT => Some((i32::from(i8::MIN), i32::from(i8::MAX))),
+        F::R16_SINT | F::R16G16_SINT | F::R16G16B16A16_SINT => Some((i32::from(i16::MIN), i32::from(i16::MAX))),
         F::R32_SINT | F::R32G32_SINT | F::R32G32B32_SINT | F::R32G32B32A32_SINT => Some((i32::MIN, i32::MAX)),
         _ => None,
     };
@@ -36,7 +36,7 @@ pub(crate) fn color_value(fmt: vk::Format, c: [f32; 4]) -> vk::ClearColorValue {
         F::R16_SFLOAT | F::R16G16_SFLOAT | F::R16G16B16_SFLOAT | F::R16G16B16A16_SFLOAT => c.map(|v| narrow(v, 65504.0, false, false)),
         F::B10G11R11_UFLOAT_PACK32 => [narrow(c[0], 65024.0, true, false), narrow(c[1], 65024.0, true, false), narrow(c[2], 64512.0, true, false), 0.0],
         F::E5B9G9R9_UFLOAT_PACK32 => [narrow(c[0], 511.0 * 128.0, true, true), narrow(c[1], 511.0 * 128.0, true, true), narrow(c[2], 511.0 * 128.0, true, true), 0.0],
-        F::R8_UNORM | F::R8G8_UNORM | F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB | F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB | F::R16_UNORM | F::R16G16_UNORM | F::R16G16B16A16_UNORM | F::R8_SNORM | F::R8G8_SNORM | F::R8G8B8A8_SNORM | F::R16_SNORM | F::R16G16_SNORM | F::R16G16B16A16_SNORM => {
+        F::R8_UNORM | F::A8_UNORM_KHR | F::R8G8_UNORM | F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB | F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB | F::R16_UNORM | F::R16G16_UNORM | F::R16G16B16A16_UNORM | F::R8_SNORM | F::R8G8_SNORM | F::R8G8B8A8_SNORM | F::R16_SNORM | F::R16G16_SNORM | F::R16G16B16A16_SNORM => {
             c.map(|v| if v.is_nan() { 0.0 } else { v })
         }
         _ => c,
@@ -122,12 +122,12 @@ impl crate::VulkanBackend {
         // The value as vkd3d-proton converts it for the view's format. `clear_convert` off
         // (VKB_CLEAR_CONVERT=0) passes the float bits as before, for A/B runs.
         let c = if self.clear_convert { color_value(view_fmt, color) } else { vk::ClearColorValue { float32: color } };
-        if let Some(r) = sub.as_ref().ok().and_then(|s| clip(rects, s.5)) {
-            if self.clear_rects(cb, &t, vk::ImageAspectFlags::COLOR, vk::ClearValue { color: c }, &r, false) {
-                self.dirty = true;
-                self.sync_op(|| format!("clear rtv rects {:#x}", t.resource));
-                return;
-            }
+        if let Some(r) = sub.as_ref().ok().and_then(|s| clip(rects, s.5))
+            && self.clear_rects(cb, &t, vk::ImageAspectFlags::COLOR, vk::ClearValue { color: c }, &r, false)
+        {
+            self.dirty = true;
+            self.sync_op(|| format!("clear rtv rects {:#x}", t.resource));
+            return;
         }
         let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).base_mip_level(mip).level_count(1).base_array_layer(layer).layer_count(layers);
         unsafe { self.vk.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &c, &[range]) };
@@ -158,12 +158,12 @@ impl crate::VulkanBackend {
         let sub = self.target_sub(&t);
         let (mip, layer, layers) = sub.as_ref().map_or((0, 0, 1), |&(_, _, m, l, n, ..)| (m, l, n));
         let c = vk::ClearDepthStencilValue { depth, stencil: u32::from(stencil) };
-        if let Some(r) = sub.as_ref().ok().and_then(|s| clip(rects, s.5)) {
-            if self.clear_rects(cb, &t, aspect, vk::ClearValue { depth_stencil: c }, &r, stencil_fmt) {
-                self.dirty = true;
-                self.sync_op(|| format!("clear dsv rects {:#x}", t.resource));
-                return;
-            }
+        if let Some(r) = sub.as_ref().ok().and_then(|s| clip(rects, s.5))
+            && self.clear_rects(cb, &t, aspect, vk::ClearValue { depth_stencil: c }, &r, stencil_fmt)
+        {
+            self.dirty = true;
+            self.sync_op(|| format!("clear dsv rects {:#x}", t.resource));
+            return;
         }
         let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).base_mip_level(mip).level_count(1).base_array_layer(layer).layer_count(layers);
         unsafe { self.vk.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &c, &[range]) };

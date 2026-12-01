@@ -21,7 +21,9 @@ pub(super) enum Kind {
     /// A call of the kernel's that took long; `a` its bytes.
     Kernel,
     /// Lists went to the card: `a` the value signalled behind them, `b` the
-    /// place of their timestamps plus one.
+    /// place of their timestamps plus one. Nothing records it since the D3D12 submit path went;
+    /// the report still reads it (TASKS.md "Slim victory-gpu").
+    #[allow(dead_code)]
     Sent,
     /// A present came back: a frame ends.
     Frame,

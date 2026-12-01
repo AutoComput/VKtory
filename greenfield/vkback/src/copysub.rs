@@ -92,7 +92,10 @@ pub(crate) fn box_extent(b: &frame::d3d::Box3) -> (u32, u32, u32) {
 pub(crate) fn footprint_len(format: u32, width: u32, height: u32, depth: u32, row_pitch: u32) -> u64 {
     let f = fmt::dxgi(format, false);
     let bc = f.is_some_and(|f| fmt::is_bc(f.0));
-    let bpp = u64::from(f.map_or(4, |f| f.1));
+    let bpp = u64::from(f.map_or_else(|| {
+        umem::loud::fail("copy footprint of a format with no Vulkan mapping (4 bytes assumed)", || format!("vkback: DXGI format {format}, {width}x{height}x{depth}"));
+        4
+    }, |f| f.1));
     let (rows, row_bytes) = if bc { (height.div_ceil(4), u64::from(width.div_ceil(4)) * bpp) } else { (height, u64::from(width) * bpp) };
     let lines = u64::from(rows) * u64::from(depth.max(1));
     lines.saturating_sub(1) * u64::from(row_pitch) + row_bytes

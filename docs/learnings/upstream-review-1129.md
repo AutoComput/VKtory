@@ -112,7 +112,7 @@ greenfield/up-hle-2. Scratch and chains: <scratch>/upports2/.
   *Solid* (count dbb1ba00c). Link to the black-world symptom: see the check file of up-hle-2.
 - **gpu-hints counts:** released shader-visible heaps 0 and fence-value label writes 0 in the cell/boat gates (both
   fixes latent there). Indirect clamps after in-epoch shader writes: ~5,000 a present as an upper bound; the real
-  count with VKB_CLAMP_VERIFY=1 (up-gpuhints): prison 60 s, 102,170 at-risk dispatches checked in line, 0 changed. Not a gap. Copies/labels can not be read early (each is its own epoch). No
+  count with VKB_CLAMP_VERIFY=1 (up-gpuhints): prison 60 s, 102,170 at-risk dispatches checked in line, 0 changed; house camera walk 180 s (issue #124, cab86d1, a contributor's run): 2,442,363 checked in line of 11,835,169 clamps, 0 changed. Not a gap. Copies/labels can not be read early (each is its own epoch). No
   loop-limit spins (prison-perf's costliest dispatch 1.11 ms). Refused refills are dominated by 'texture title
   memory partly outside umem', not by the refresh budget (42 'fill ring full' in a boat gate). *Solid* (run logs).
 

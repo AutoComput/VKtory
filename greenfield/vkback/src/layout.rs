@@ -18,8 +18,9 @@ pub struct Layout {
 /// fill and the slot-range check (desccheck.rs) all read it.
 ///
 /// The typed bindings are addressed by the title's slot (`0..heap_slots`); bindings 4/5 also hold
-/// the raw twins at `index + RAW_TWIN`. `VKB_SLOT_CENSUS` on the house scene reaches the last slot
-/// of every binding, so the arrays are sized to exactly those ranges. The old fixed 2^21/2^22
+/// the raw twins at `index + RAW_TWIN`. A slot census on the house scene (a contributor-side
+/// diagnostic of PR #34, not in the tree) reached the last slot of every binding, so the arrays are
+/// sized to exactly those ranges. The old fixed 2^21/2^22
 /// counts declared 20,971,520 descriptors against the device's 8,388,606
 /// (`VkPipelineLayoutCreateInfo-descriptorType-03018` and friends), and the storage-buffer pair
 /// alone was 2 over.
@@ -29,21 +30,16 @@ pub(crate) fn desc_counts(heap_slots: u32) -> [u32; 7] {
     [typed, typed, typed, typed, twin, twin, typed]
 }
 
-/// The heap's view slots: `VKB_HEAP_SLOTS`, else the title's 1,245,184. The run, vk-replay and
-/// vk-xlcost all read it here, so a tool's layout is the run's.
-pub fn heap_slots() -> Result<u32, String> {
-    match std::env::var("VKB_HEAP_SLOTS") {
-        Err(std::env::VarError::NotPresent) => Ok(1_245_184),
-        Ok(v) => v.parse().map_err(|_| format!("VKB_HEAP_SLOTS={v:?} is not a number")),
-        Err(e) => Err(format!("VKB_HEAP_SLOTS: {e}")),
-    }
-}
+/// The heap's view slots: the title's 1,245,184 (both console versions). The run and the tools (vk-xlcost,
+/// vk-mutprobe) all take it from here.
+pub const HEAP_SLOTS: u32 = 1_245_184;
+const _: () = assert!(HEAP_SLOTS > 0 && HEAP_SLOTS <= crate::RAW_TWIN, "the typed slots of bindings 4/5 must stay below the raw twins");
 
 /// Makes the layout for a heap of `heap_slots` view slots.
 pub fn make(d: &Dev, heap_slots: u32) -> Result<Layout, String> {
     if heap_slots == 0 || heap_slots > crate::RAW_TWIN {
         return Err(format!(
-            "VKB_HEAP_SLOTS {heap_slots} out of range 1..={} (deliberately unhandled: 0 is an empty layout, above RAW_TWIN \
+            "{heap_slots} out of range 1..={} (deliberately unhandled: 0 is an empty layout, above RAW_TWIN \
              the typed slots of bindings 4/5 overlap the raw twins)",
             crate::RAW_TWIN
         ));
@@ -119,13 +115,17 @@ pub fn sampler(d: &Dev, q: Option<&SamplerDesc>) -> Result<vk::Sampler, String> 
         2 => vk::SamplerAddressMode::MIRRORED_REPEAT,
         4 => vk::SamplerAddressMode::CLAMP_TO_BORDER,
         5 => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
-        _ => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        3 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        _ => {
+            umem::loud::fail("sampler address mode outside D3D12's set (CLAMP assumed)", || format!("vkback: D3D12_TEXTURE_ADDRESS_MODE {a}"));
+            vk::SamplerAddressMode::CLAMP_TO_EDGE
+        }
     };
     let f = q.filter;
     // D3D12_FILTER_ANISOTROPIC (0x55) and MIN_MAG_ANISOTROPIC_MIP_POINT (0x54), with their
     // comparison and min/max forms: the anisotropic bit.
     let aniso = f & 0x40 != 0;
-    let cmp = f & 0x180 == 0x80 || f & 0x180 == 0x80;
+    let cmp = f & 0x180 == 0x80;
     let reduction = match f & 0x180 {
         0x100 => Some(vk::SamplerReductionMode::MIN),
         0x180 => Some(vk::SamplerReductionMode::MAX),

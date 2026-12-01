@@ -424,10 +424,10 @@ impl VulkanBackend {
 impl VulkanBackend {
     /// The workers were just made: all at work if the renderer is waiting or warming.
     pub(crate) fn hold_workers_made(&mut self) {
-        if self.hold.busy {
-            if let Some(w) = self.workers.as_ref() {
-                w.set_active(w.all);
-            }
+        if self.hold.busy
+            && let Some(w) = self.workers.as_ref()
+        {
+            w.set_active(w.all);
         }
     }
 }

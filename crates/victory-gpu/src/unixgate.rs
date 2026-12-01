@@ -14,9 +14,9 @@
 //! threads end. Exits that call [`close`]: the title's `TerminateProcess` of itself and its
 //! unhandled-exception filter (victory-hle kernel.rs), the end after a suspend (lifecycle.rs),
 //! a removed device (d3d12x.rs), and the CRT's `exit` before the other threads end (the loader's
-//! `detach_all`, through `victory_loader::before_threads_end`). Not covered: the loader's
-//! `end_process` after its 5 s detach deadline (it may not take locks or the heap) and a crash of
-//! our own code.
+//! `detach_all`, through `victory_loader::before_threads_end`). The loader's `end_process` after its
+//! 5 s detach deadline calls the same gate through `close_no_alloc` (no heap or lock); only a crash
+//! of our own code is not covered.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
@@ -106,7 +106,7 @@ pub fn load(wine_default: &str) -> Result<(Dispatcher, u64), String> {
         };
         let dispatch: u64 = *(var as *const u64);
         let mut res = [0u64; 2];
-        let st = NtQueryVirtualMemory(GetCurrentProcess() as *mut c_void, (&raw const us).cast(), 1002, res.as_mut_ptr().cast(), 16, std::ptr::null_mut());
+        let st = NtQueryVirtualMemory(GetCurrentProcess(), (&raw const us).cast(), 1002, res.as_mut_ptr().cast(), 16, std::ptr::null_mut());
         if st != 0 {
             return Err(format!("{so}: status {st:#x}"));
         }
@@ -140,12 +140,26 @@ pub fn close() {
         return;
     }
     let started = std::time::Instant::now();
-    while INSIDE.load(SeqCst) != 0 && started.elapsed() < DRAIN {
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    drain(started);
     match INSIDE.load(SeqCst) {
         0 => tracing::info!(ms = started.elapsed().as_millis() as u64, "process ending: no thread is in the unix library"),
         n => tracing::warn!(threads = n, "process ending: threads still in the unix library after 2 s; the process may abort on the way out"),
+    }
+}
+
+/// The loader's last-resort `end_process` (detach deadline): the same close, without logging. It
+/// must not take the heap or a lock — a thread that ended can hold them — so this version only
+/// touches the static atomics and the clock/sleep syscalls.
+pub fn close_no_alloc() {
+    CLOSED.store(true, SeqCst);
+    drain(std::time::Instant::now());
+}
+
+/// Waits until no call is under way, `DRAIN` at most from `started`: atomics, the clock and sleeps only (no heap or
+/// lock), so `close_no_alloc` may use it too.
+fn drain(started: std::time::Instant) {
+    while INSIDE.load(SeqCst) != 0 && started.elapsed() < DRAIN {
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 

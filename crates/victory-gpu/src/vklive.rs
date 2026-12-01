@@ -160,8 +160,7 @@ fn send_window() {
     let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: as above; `rect` is ours.
     unsafe { GetClientRect(hwnd as HWND, &mut rect) };
-    let mut call = Call::default();
-    call.a = [xid, hwnd as u64, (rect.right - rect.left) as u64, (rect.bottom - rect.top) as u64, 0, 0];
+    let mut call = Call { a: [xid, hwnd as u64, (rect.right - rect.left) as u64, (rect.bottom - rect.top) as u64, 0, 0], ..Default::default() };
     // SAFETY: as in `send`.
     let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_WINDOW, (&raw mut call).cast()) };
     tracing::info!(hwnd = format_args!("{hwnd:#x}"), xid = format_args!("{xid:#x}"), status = st, "vkback live: the title's window handed to the unix side");
@@ -404,8 +403,7 @@ fn written_first(c: &Client, b: &mut Vec<u8>, take_written: bool) {
 pub(crate) fn remap(seq: u64, ranges: &[(u64, u64)], what: u64) -> bool {
     let Some(c) = client() else { return false };
     let flat: Vec<u64> = ranges.iter().flat_map(|&(a, n)| [a, n]).collect();
-    let mut call = Call::default();
-    call.a = [seq, flat.as_ptr() as u64, ranges.len() as u64, what, 0, 0];
+    let mut call = Call { a: [seq, flat.as_ptr() as u64, ranges.len() as u64, what, 0, 0], ..Default::default() };
     // SAFETY: as in `send`; `flat` outlives the call.
     let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, codes::OP_LIVE_REMAP, (&raw mut call).cast()) };
     st == 0 && call.ret == 0 && what == codes::REMAP_DEFERRED
@@ -415,8 +413,7 @@ pub(crate) fn remap(seq: u64, ranges: &[(u64, u64)], what: u64) -> bool {
 /// `out` with released numbers (waiting up to `wait_ms`). None: no unix side, or it is ending.
 pub(crate) fn remaps_released(out: &mut [u64], wait_ms: u64, done: u64) -> Option<usize> {
     let c = client()?;
-    let mut call = Call::default();
-    call.a = [out.as_mut_ptr() as u64, out.len() as u64, wait_ms, done, 0, 0];
+    let mut call = Call { a: [out.as_mut_ptr() as u64, out.len() as u64, wait_ms, done, 0, 0], ..Default::default() };
     // SAFETY: as in `send`; `out` holds `a1` numbers.
     let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, codes::OP_LIVE_REMAPS, (&raw mut call).cast()) };
     (st == 0 && call.ret >= 0).then_some(call.ret as usize)

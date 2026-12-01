@@ -1,7 +1,7 @@
 //! Live: keeping the textures filled from title memory up to date. The write watch's upkeep
 //! (`watch_texture`, `gpu_wrote`, `title_written`) and the refills: `refresh_dirty` for the
 //! textures the watch marked (and those whose last refill was refused, `TexWatch::refused`), and
-//! the polled `refresh_textures` (`VKB_TEX_POLL=1`). Moved out of lib.rs (AGENTS.md rule 4) with
+//! the dirty-texture refresh. Moved out of lib.rs (AGENTS.md rule 4) with
 //! the fix of audit A1.
 
 use crate::*;
@@ -13,7 +13,7 @@ impl VulkanBackend {
     pub(crate) fn watch_texture(&mut self, id: u64, img: &Img, info: &frame::texture::TextureInfo, pieces: Vec<(u64, u64)>) {
         const GPU_WRITTEN: u32 = 1 | 2 | 4;
         let frame::texture::Source::TitleMemory { address, tiled_bytes } = info.source else { return };
-        if img.desc.flags & GPU_WRITTEN != 0 || self.tex_poll {
+        if img.desc.flags & GPU_WRITTEN != 0 {
             return;
         }
         self.texw.add(id, (address, tiled_bytes), pieces);
@@ -52,11 +52,6 @@ impl VulkanBackend {
     /// ahead of the next batch: no submission or wait of their own). Called before each Execute's
     /// lists and at presents.
     pub fn refresh_dirty(&mut self) {
-        if self.tex_poll {
-            static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-            let budget = *BUDGET.get_or_init(|| crate::envc!("VKB_REFRESH_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(64u64) << 20);
-            return self.refresh_textures(budget);
-        }
         // The refused refills whose next try is due (`backoff`) are dirty again.
         self.texw.tick(self.frame_no);
         if self.texw.dirty.is_empty() || self.tex.is_none() {
@@ -212,67 +207,5 @@ impl VulkanBackend {
         if let Some(tries) = self.texw.filled(id) {
             self.note("texture refilled after refusals (its memory is all there again)", || format!("{id:#x} after {tries} refused"));
         }
-    }
-
-    /// `VKB_TEX_POLL=1`: re-reads textures from title memory, in turns, about `budget` bytes per
-    /// call, and uploads those whose contents changed (the blind refresh before `texwatch`).
-    pub fn refresh_textures(&mut self, budget: u64) {
-        if self.tex_keys.is_empty() || self.tex.is_none() {
-            return;
-        }
-        let t0 = crate::tick::Tick::now();
-        let mut spent = 0u64;
-        let (mut temps, mut work) = (vec![], vec![]);
-        let ids: Vec<u64> = self.tex_keys.range(self.refresh_at..).chain(self.tex_keys.range(..self.refresh_at)).map(|(&id, _)| id).collect();
-        for id in ids {
-            if spent >= budget {
-                break;
-            }
-            self.refresh_at = id + 1;
-            let (k, old) = self.tex_keys[&id];
-            let Some(img) = self.images.get(&id).copied() else {
-                self.tex_keys.remove(&id);
-                continue;
-            };
-            spent += (img.desc.width * u64::from(img.desc.height) * u64::from(img.bpp.max(1)) * u64::from(img.layers.max(1))).max(4096);
-            if old == GPU_FILLED {
-                if let Some(info) = self.fill_info.get(&id).map(|i| (**i).clone()) {
-                    // (The poll comes round to every texture again: a refusal needs no retry of
-                    // its own here, only the count; refusals are counted in the prepare.)
-                    match self.gpu_fill_prepare(&img, &info, &mut temps, &mut work, false, true) {
-                        Ok(fill::Prepared::Yes) => {
-                            self.refreshed.0 += 1;
-                            self.refreshed.1 += info.contents_bytes;
-                        }
-                        Ok(_) => {}
-                        Err(e) => self.note("texture refill failed: a buffer could not be made (polled again)", || format!("{id:#x}: {e}")),
-                    }
-                    self.record_fills(&mut work, &mut temps);
-                }
-                continue;
-            }
-            let Some((info, Some(data))) = (self.tex.as_mut().unwrap())(&k) else { continue };
-            let h = hash_bytes(&data);
-            if h == old {
-                continue;
-            }
-            // The hash only once the upload is recorded: after a failed one the next turn's
-            // hash differs again and the texture is uploaded then.
-            match self.upload_info(&img, &info, &data) {
-                Ok(()) => {
-                    self.tex_keys.insert(id, (k, h));
-                    self.refreshed.0 += 1;
-                    self.refreshed.1 += data.len() as u64;
-                }
-                Err(e) => self.note("texture refresh upload failed (polled again)", || format!("{id:#x}: {e}")),
-            }
-        }
-        if let Err(e) = self.gpu_fill_submit(std::mem::take(&mut work)) {
-            self.note("texture refresh on the GPU failed", || e);
-        }
-        for t in temps {
-            self.release_temp(t);
-        }
-        self.pf("tex: refresh (polled; provider, detile, hash, record)", t0);
     }
 }

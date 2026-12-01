@@ -132,7 +132,7 @@ impl VulkanBackend {
     /// view of that plane's twin.
     pub(crate) fn twin_view(&mut self, id: u64, plane: u8, key: ViewKey) -> Option<Result<vk::ImageView, String>> {
         let (image, fmt) = self.depth_twin(id, plane).map(|t| (t.image, t.fmt))?;
-        Some(self.view_for(ViewKey { image, fmt, ..key }, false, false))
+        Some(self.view_for(ViewKey { image, fmt, ..key }, false))
     }
 
     /// An op reads slot `addr`: if it shows a twin, the list uses the twin (shortcut, as the D3D12

@@ -99,6 +99,12 @@ perf-spikes.md hand-off 6 (clamp prologue, 62 -> 34 ms).
   "radv/amdgpu: failed to set new pstate. (-16)" (EBUSY setting the stable power state SQTT wants). Retry when
   nothing else holds the pstate, or check `power_dpm_force_performance_level`. MESA_VK_TRACE also disables vkback's
   pipeline cache, so the frame runs at ~10 fps while pipelines build: capture later than world+52.
+- **RGP since the second device went** (issue #35, RX 6800, Mesa 26.3.1, stock): `MESA_VK_TRACE=rgp`,
+  `MESA_VK_TRACE_TRIGGER=<file>` (each touch of the file captures one frame; touch it 150 s or more into the world),
+  `RADV_THREAD_TRACE_INSTRUCTION_TIMING=true`. The `.rgp` goes to /tmp, 0.5-0.9 GB a frame. If a process still holds
+  two Vulkan devices, the second gets the pstate EBUSY above and captures nothing; issue #9 has a RADV patch for
+  that case (`radv_sqtt.c`: go on when the performance counters are busy). Captures run at profile_peak clocks
+  (~1.5x longer times).
 
 ## Title memory by address (gpu-3, 2026-11-27)
 

@@ -40,7 +40,7 @@ const PART: usize = 4096;
 pub(crate) enum Place {
     Vram,
     Gtt,
-    /// Past both lines (or spill off and past the VRAM line): refused.
+    /// Past both lines: refused.
     None,
 }
 
@@ -51,7 +51,7 @@ pub(crate) struct Life {
     /// The start of the view heap a placed view was last written into (`write_slot`): slot addresses of nulled slots.
     pub(crate) heap: u64,
     /// Images in GTT memory now, with their approximate bytes.
-    gtt: HashMap<vk::Image, u64>,
+    pub(crate) gtt: HashMap<vk::Image, u64>,
     /// Textures made in GTT, refused past both lines (counters).
     pub(crate) spilled: u64,
     pub(crate) refused_both: u64,

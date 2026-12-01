@@ -136,6 +136,13 @@ time and owner (a docs/TASKS.md heading that quotes the kind's text; open issues
 after every game run"). `tools/play.sh` runs it when the game exits (`LOUD_ISSUES=1` adds the issue lookup);
 `--strict` exits 3 when a kind has no owner. Matching rules are in the script's docstring.
 
+### Thread stacks at set times (VICTORY_STACKS)
+`VICTORY_STACKS=<s>,<s>,...` (victory-loader `stacks.rs`; `VICTORY_STACKS_REGS=1` adds registers) prints every
+thread's stack as module+rva at those seconds: the way to find what the title waits on. **Limit:** it suspends each
+thread with `SuspendThread`, which Wine delivers as SIGUSR1; a run with it once ended in a nested exception inside
+Wine's `usr1_handler` that the same run without it did not show (issue #62). So in a crash hunt, a fault right after
+a sample is suspect: repeat without `VICTORY_STACKS` before reading it as the title's.
+
 ### Rule-32 errors and strict mode (VKB_STRICT)
 - **Answers:** which title data or calls broke what our code expects in a run (unknown resources, uncommitted memory,
   address 0 handed to the GPU, unsupported views/copies, short title structs, unmapped formats/topologies, clamp.comp
@@ -297,19 +304,38 @@ after every game run"). `tools/play.sh` runs it when the game exits (`LOUD_ISSUE
   (greenfield/save).
 - **Cost:** nothing measurable (a few lines per save). **Limits:** drops lines if stderr stalls (counted).
 
-### victory-hle unit tests under wine (xtest.sh)
+### victory-hle unit tests under wine
 - **Answers:** whether victory-hle's lib tests pass (they only build for Windows with `--features diagnostics`).
-- **Run:** build `tools/lock.sh build save-xtest cargo xwin test --no-run -p victory-hle --features diagnostics --target
-  x86_64-pc-windows-msvc -j 6 > <scratch>/save-fix/xtest-build.log 2>&1`, then `<scratch>/save-fix/xtest.sh
-  [filter]` (`W=<worktree>`; output in xtest-out.txt). Needs the untracked victory-loader `pool_sites.rs` in the
-  worktree (copy from VIctory-gf-mainmerge).
-- **Cost:** ~2-5 min build, ~10 s run, no GPU lock. **Limits:** the NTFS link-limit test always fails under wine.
+- **Run:** `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=$PWD/tools/proton-run.sh cargo xwin test -p victory-hle
+  --lib --features diagnostics --target x86_64-pc-windows-msvc -j 6` (a test-name filter goes after `--`).
+  When the worktree is on a path this wine cannot see (a `/run/host/...` mount), build with `--no-run`, copy
+  the exes from `target/x86_64-pc-windows-msvc/debug/deps/` into a `$HOME` directory and run
+  `tools/proton-run.sh <dir>/victory_hle-*.exe` (and the `tests/*-*.exe` binaries) from there.
+- **Cost:** ~2-5 min build, ~10 s run, no GPU lock. **Limits:** the NTFS link-limit test always fails under
+  wine (it needs a real NTFS temp folder); 2026-12-01: 169 passed, that 1 failed, 2 ignored, the three
+  integration tests pass.
 
 ## Standalone Vulkan tools (greenfield/tools)
-- `vk-replay <capture> --containers DIR --present N` replays a captured present using the capture's
-  shader containers in `DIR`. `VKB_DRY=1` stops after collecting the present and preparing its shaders.
-- `vk-scopetest`: on-card memory-scope probe (known-wrong). `vk-texdiff`, `vk-restore-test`,
-  `vk-store` *(to complete: question + command each)*.
+- `vk-scopetest`: on-card memory-scope probe (known-wrong). `vk-store` *(to complete: question + command)*.
+
+### One-mutable-binding descriptor heap probe (vk-mutprobe, 2026-12-01)
+- **Answers:** whether set 0's seven typed bindings can become one `VK_DESCRIPTOR_TYPE_MUTABLE_EXT` binding
+  (docs/TASKS.md "Descriptor heap as one array", issue #57): extension/feature/`VK_EXT_descriptor_heap`
+  presence, per-type descriptor sizes, the one-binding layout's size against `layout::make`'s, whether the
+  real 3,342,336-slot buffer allocates device local and BAR-mapped, and - by dispatching a test shader - how
+  one mutable slot serves every access kind, what `vkGetDescriptorEXT` for `MUTABLE_EXT` returns, where
+  concrete-type descriptors must sit in the slot, the null forms, and the ACO assembly that shows the
+  driver's own descriptor loads. Answers so far on the reference card: in the tool's output header (learnings
+  descriptor-heap-array.md). No game run.
+- **Run:** `cargo run -p vkback --bin vk-mutprobe` (needs `spirv-as` on PATH; `--asm <file>` writes the test
+  shader's ACO assembly). Under the validation layer for the VVL view: the rule-35 environment variables
+  around it. Cross-family reads (an image descriptor's bytes through a buffer op) fault the GPU; the tool
+  only dispatches same-family reads and one valid descriptor per slot.
+- **Where:** vkback `src/bin/vk-mutprobe.rs` (self-contained device, the test SPIR-V in the file).
+- **Cost:** seconds; the sizes section allocates the full 102 MiB layout briefly.
+- **Limits:** RADV/GFX12 only in what it proves (the payload layout is the driver's); the mutable-typed
+  `vkGetDescriptorEXT` route is dumped, not dispatched (a half-written slot's buffer address is garbage and
+  faults).
 
 ## Vulkan API misuse
 
@@ -331,6 +357,13 @@ after every game run"). `tools/play.sh` runs it when the game exits (`LOUD_ISSUE
   inside shaders) are off: `<scratch>/cmdpool2/vvl.sh` has them, for debugging only.
 
 ## Performance
+
+### Save points
+- `tools/save.sh backup|restore|add|list`: named copies of the title's save folder in the prefix
+  (`VKTORY_PREFIX`), kept under `VKTORY_DATA/saves-backup/`. `add <name> <zip-or-dir>` stores a save without
+  touching the current one. `play.sh` with `VKTORY_SAVE=<name>` restores that copy for one run and puts the
+  saves from before back when the run ends (a killed run leaves them as `before-run-<run>`), so a scene starts
+  from the same point every time.
 
 ### Frame flight recorder: every frame of a run, the slow ones explained (frec + frames.py, boat30, boat30-2)
 - **Answers:** which frames of a run are over 33.3 ms (over ALL frames of the world window, not a steady state),
@@ -388,11 +421,17 @@ after every game run"). `tools/play.sh` runs it when the game exits (`LOUD_ISSUE
   `START=boat SKIP_REPEAT=6 WORLD_SECS=135 PROF_AT="115 125"` for the boat deck). Offline:
   `python3 greenfield/tools/gpuprof/names.py names.tsv` (once, reads the shader store), then
   `python3 greenfield/tools/gpuprof/attr.py <run> [k] --names names.tsv [--top N] [--class REGEX]`.
+  For all profiled frames at once, or an A/B of two runs, use
+  `python3 greenfield/tools/gpuprof/compare.py <runA> [runB] --names names.tsv [--top N]`: it reports
+  mean ms/frame and, with two runs, B-A deltas by class, shader family, pass and title list (numbered
+  in frame order like passes; the `gpuprof list` lines name each one's title id). It also adds the
+  `sync` class (barriers + descriptor copies), which sits outside `attr.py`'s op spans. The shader
+  classification lives in `classes.py`, shared by both tools.
 - **Where:** vkback `gpuprof.rs` (`gpuprof op/pipe/passdesc` lines in vk.log, greenfield/prison-perf 5998548cc),
   `greenfield/tools/gpuprof/`.
 - **Cost:** no extra run; the profiled frame waits for the GPU (one hitch); ~15k log lines per profiled frame.
 - **Limits:** the marks serialise the frame: sums are upper bounds (prison 48.7 ms marked vs 45.5 ms unmarked busy),
-  good for ranking; the clamp prologue and texture refresh copies are outside the op spans; classes are name regexes
+  good for ranking; the clamp prologue is still outside the op spans (its command buffer is long-lived, so start/end marks produced bogus multi-second spans); texture-refresh copies are marked; classes are name regexes
   (attr.py `label`).
 
 ### Translation cost ranking (vk-xlcost + rank.py)

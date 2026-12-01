@@ -64,10 +64,10 @@ pub(crate) fn device_scope(code: &mut std::borrow::Cow<'_, [u32]>) -> usize {
             OP_STORE if len > 3 => Some((at + 3, MAKE_POINTER_AVAILABLE)),
             _ => None,
         };
-        if let Some((i, bit)) = mask {
-            if code[i] & bit != 0 && code[i] & VOLATILE == 0 {
-                marks.push(i);
-            }
+        if let Some((i, bit)) = mask
+            && code[i] & bit != 0 && code[i] & VOLATILE == 0
+        {
+            marks.push(i);
         }
         at += len;
     }

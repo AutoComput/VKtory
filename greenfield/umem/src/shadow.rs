@@ -91,8 +91,10 @@ impl Memory {
             None => {
                 // VRAM the CPU does not see, of a type the title window takes.
                 let w = self.window(st, 0).ok()?;
-                let bits = self.device.get_buffer_memory_requirements(w.buffer).memory_type_bits;
-                let mp = self.instance.get_physical_device_memory_properties(self.pdev);
+                // SAFETY: the device, the instance and the physical device are live; `w.buffer` is a buffer of this device.
+                let bits = unsafe { self.device.get_buffer_memory_requirements(w.buffer) }.memory_type_bits;
+                // SAFETY: as above.
+                let mp = unsafe { self.instance.get_physical_device_memory_properties(self.pdev) };
                 let t = (0..mp.memory_type_count).find(|&i| bits & (1 << i) != 0
                     && mp.memory_types[i as usize].property_flags == vk::MemoryPropertyFlags::DEVICE_LOCAL);
                 if t.is_none() { self.log("umem shadow: no VRAM type binds into the title window; no copies"); }
@@ -100,15 +102,22 @@ impl Memory {
                 t
             }
         }?;
-        let memory = self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(SLAB).memory_type_index(ty), None).ok()?;
-        let buffer = match self.device.create_buffer(&vk::BufferCreateInfo::default().size(SLAB)
-            .usage(vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC), None) {
+        // SAFETY: the device is live; the memory and the buffer are created here, bound once, and freed on every failure path before anything else sees them.
+        let memory = unsafe { self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(SLAB).memory_type_index(ty), None) }.ok()?;
+        // SAFETY: as above.
+        let buffer = match unsafe { self.device.create_buffer(&vk::BufferCreateInfo::default().size(SLAB)
+            .usage(vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC), None) } {
             Ok(b) => b,
-            Err(_) => { self.device.free_memory(memory, None); return None; }
+            // SAFETY: `memory` is unbound and unused.
+            Err(_) => { unsafe { self.device.free_memory(memory, None) }; return None; }
         };
-        if self.device.bind_buffer_memory(buffer, memory, 0).is_err() {
-            self.device.destroy_buffer(buffer, None);
-            self.device.free_memory(memory, None);
+        // SAFETY: `buffer` and `memory` are fresh and unbound.
+        if unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }.is_err() {
+            // SAFETY: neither has been used.
+            unsafe {
+                self.device.destroy_buffer(buffer, None);
+                self.device.free_memory(memory, None);
+            }
             return None;
         }
         st.shadow.slabs.push(Slab { memory, buffer, free: (1..SLOTS).rev().collect() });
@@ -122,10 +131,13 @@ impl Memory {
         let (pool, cb, fence) = match st.shadow.cmd {
             Some(c) => c,
             None => {
-                let Ok(pool) = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family)
-                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) else { return false };
-                let Ok(cbs) = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) else { return false };
-                let Ok(fence) = d.create_fence(&vk::FenceCreateInfo::default(), None) else { return false };
+                // SAFETY: the device is live; the pool, the command buffer and the fence are created here and kept in `st.shadow.cmd`.
+                let Ok(pool) = (unsafe { d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }) else { return false };
+                // SAFETY: `pool` was just created.
+                let Ok(cbs) = (unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) }) else { return false };
+                // SAFETY: the device is live.
+                let Ok(fence) = (unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }) else { return false };
                 st.shadow.cmd = Some((pool, cbs[0], fence));
                 (pool, cbs[0], fence)
             }
@@ -137,13 +149,16 @@ impl Memory {
             match groups.iter_mut().find(|g| g.0 == (src, dst)) { Some(g) => g.1.push(r), None => groups.push(((src, dst), vec![r])) }
         }
         let run = || -> ash::prelude::VkResult<()> {
-            d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
-            for ((src, dst), regions) in &groups { d.cmd_copy_buffer(cb, *src, *dst, regions); }
-            d.end_command_buffer(cb)?;
-            let cbs = [cb];
-            d.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence)?;
-            d.wait_for_fences(&[fence], true, 5_000_000_000)?;
-            d.reset_fences(&[fence])
+            // SAFETY: `cb`, `fence` and the copy queue belong to this device; the command buffer is idle here (every submit is waited for) and this call alone uses the copy queue.
+            unsafe {
+                d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+                for ((src, dst), regions) in &groups { d.cmd_copy_buffer(cb, *src, *dst, regions); }
+                d.end_command_buffer(cb)?;
+                let cbs = [cb];
+                d.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence)?;
+                d.wait_for_fences(&[fence], true, 5_000_000_000)?;
+                d.reset_fences(&[fence])
+            }
         };
         match run() {
             Ok(()) => true,
@@ -287,12 +302,18 @@ impl Memory {
     /// Teardown (the device is idle).
     pub(crate) unsafe fn shadow_destroy(&self, st: &mut State) {
         if let Some((pool, _, fence)) = st.shadow.cmd.take() {
-            self.device.destroy_fence(fence, None);
-            self.device.destroy_command_pool(pool, None);
+            // SAFETY: the device is idle, so nothing uses the fence or the pool.
+            unsafe {
+                self.device.destroy_fence(fence, None);
+                self.device.destroy_command_pool(pool, None);
+            }
         }
         for s in st.shadow.slabs.drain(..) {
-            self.device.destroy_buffer(s.buffer, None);
-            self.device.free_memory(s.memory, None);
+            // SAFETY: the device is idle, so nothing uses the slab.
+            unsafe {
+                self.device.destroy_buffer(s.buffer, None);
+                self.device.free_memory(s.memory, None);
+            }
         }
         st.shadow.blocks.clear();
     }

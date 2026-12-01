@@ -356,7 +356,8 @@ pub const STENCIL_ASPECT: u32 = 1 << 31;
 /// The components of a texture view, packed one `VkComponentSwizzle` per byte (r lowest), with
 /// [`STENCIL_ASPECT`] set for a view of the stencil plane; 0 = identity on the default aspect.
 /// As vkd3d-proton: `vkd3d_set_view_swizzle_for_format` (resource.c:5590) for the view's DXGI format
-/// `view_fmt` (stencil views (0,R,0,0), A8_UNORM as R8 with (0,0,0,R), B8G8R8X8 with alpha 1), then,
+/// `view_fmt` (stencil views (0,R,0,0), B8G8R8X8 with alpha 1; A8_UNORM none: vkd3d-proton swizzles
+/// (0,0,0,R) only where A8 is emulated as R8, and vkback makes it A8_UNORM_KHR, `fmt::dxgi`), then,
 /// for an SRV (`srv`), `vk_component_mapping_compose` with its `Shader4ComponentMapping`
 /// (`vk_component_mapping_from_d3d12`, resource.c:5646-5730, applied at 5799). UAVs take no swizzle
 /// (vkd3d's `allowed_swizzle` is false for them; Vulkan forbids swizzled storage views).
@@ -372,8 +373,6 @@ pub fn components(srv: bool, d: &[u32; 10], depth_image: bool) -> u32 {
     let mut c = [S::R, S::G, S::B, S::A];
     if stencil {
         c = [S::ZERO, S::R, S::ZERO, S::ZERO];
-    } else if view_fmt == 65 {
-        c = [S::ZERO, S::ZERO, S::ZERO, S::R];
     } else if matches!(view_fmt, 88 | 93) {
         c[3] = S::ONE;
     }
@@ -471,8 +470,8 @@ mod tests {
         let srv = |fmt: u32, map: u32| [fmt, 4, map, 0, 0, 1, 0, 0, 0, 0];
         // The default mapping on a plain format: identity.
         assert_eq!(components(true, &srv(28, 5768), false), 0);
-        // A8: alpha from red.
-        assert_eq!(m(components(true, &srv(65, 5768), false)), [S::ZERO, S::ZERO, S::ZERO, S::R]);
+        // A8: identity (the image is A8_UNORM_KHR, which reads (0, 0, 0, a) as D3D12's A8).
+        assert_eq!(components(true, &srv(65, 5768), false), 0);
         // A stencil view of a depth image: the stencil aspect, read as green.
         let w = components(true, &srv(22, 5768), true);
         assert_ne!(w & STENCIL_ASPECT, 0);

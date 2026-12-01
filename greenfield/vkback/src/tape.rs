@@ -748,6 +748,7 @@ mod tests {
     /// A tape holds the commands in the order and with the values of their calls: bytes are copied
     /// when recorded, so a later change to the caller's array does not reach the replay.
     #[test]
+    #[allow(unused_assignments)] // `pc[0] = 9` is the caller's later change the tape must not see
     fn tape_keeps_order_and_values() {
         let s = Store::default();
         let cb = s.open();

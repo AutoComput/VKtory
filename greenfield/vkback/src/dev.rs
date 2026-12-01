@@ -103,19 +103,32 @@ impl Dev {
             let mut rob2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
             let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
             let mut m5f = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
+            let mut deriv = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default();
             // Pipeline statistics and the compiled code of a pipeline (the offline cost tool, vk-xlcost):
             // RADV only keeps them for pipelines made with the capture flags, so the other tools pay nothing.
             let mut pexf = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
             let has_pex = has_ext(&instance, phys, ash::khr::pipeline_executable_properties::NAME);
             let has_m5 = has_ext(&instance, phys, ash::khr::maintenance5::NAME);
-            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13).push_next(&mut dbf).push_next(&mut rob2).push_next(&mut mesh);
+            let has_deriv = has_ext(&instance, phys, umem::KHR_COMPUTE_SHADER_DERIVATIVES);
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13).push_next(&mut dbf).push_next(&mut rob2);
             if has_m5 {
                 f2 = f2.push_next(&mut m5f);
             }
             if has_pex {
                 f2 = f2.push_next(&mut pexf);
             }
+            if has_deriv {
+                f2 = f2.push_next(&mut deriv);
+            }
             instance.get_physical_device_features2(phys, &mut f2);
+            // RADV reports primitiveFragmentShadingRateMeshShader on, but enabling it without
+            // primitiveFragmentShadingRate is invalid (VUID-...meshShader-07033). No translated program
+            // writes a per-primitive shading rate, so the dependent bit is cleared rather than enabling
+            // the whole fragment-shading-rate family. Queried on its own and chained after the main
+            // query, so the main query cannot set the bit again.
+            instance.get_physical_device_features2(phys, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut mesh));
+            mesh.primitive_fragment_shading_rate_mesh_shader = vk::FALSE;
+            f2 = f2.push_next(&mut mesh);
             // Kept on: robustBufferAccess2 requires it (as umem's full_features device, which notes why).
             let prio = [1.0f32];
             let q = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
@@ -125,6 +138,9 @@ impl Dev {
             }
             if has_pex {
                 exts.push(ash::khr::pipeline_executable_properties::NAME.as_ptr());
+            }
+            if has_deriv {
+                exts.push(umem::KHR_COMPUTE_SHADER_DERIVATIVES.as_ptr());
             }
             let ci = vk::DeviceCreateInfo::default().queue_create_infos(&q).enabled_extension_names(&exts).push_next(&mut f2);
             let dev = instance.create_device(phys, &ci, None).map_err(e)?;

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use vicrec::event::{Entry, Parsed, Reader};
 use vicrec::pipeline;
 use vicrec::regions;
-use vicrec::restore::RangeSet;
+use vicrec::ranges::RangeSet;
 
 fn mib(b: u64) -> String {
     format!("{:.1} MiB", b as f64 / 1048576.0)

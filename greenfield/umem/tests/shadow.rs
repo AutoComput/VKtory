@@ -7,14 +7,16 @@ use umem::*;
 const BLOCK: u64 = 64 * KIB;
 
 unsafe fn fill(at: usize, len: u64, v: u32) {
-    let w = std::slice::from_raw_parts_mut(at as *mut u32, len as usize / 4);
+    // SAFETY: the caller passes `len` committed, writable bytes at `at`.
+    let w = unsafe { std::slice::from_raw_parts_mut(at as *mut u32, len as usize / 4) };
     for (i, x) in w.iter_mut().enumerate() {
         *x = v ^ i as u32;
     }
 }
 
 unsafe fn holds(at: usize, len: u64, v: u32) -> bool {
-    std::slice::from_raw_parts(at as *const u32, len as usize / 4).iter().enumerate().all(|(i, &x)| x == v ^ i as u32)
+    // SAFETY: the caller passes `len` committed, readable bytes at `at`.
+    unsafe { std::slice::from_raw_parts(at as *const u32, len as usize / 4) }.iter().enumerate().all(|(i, &x)| x == v ^ i as u32)
 }
 
 #[test]

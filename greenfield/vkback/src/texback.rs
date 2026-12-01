@@ -104,10 +104,10 @@ impl VulkanBackend {
     /// An op reads slot `index`: if it is an unordered view of a texture of the kinds, the list
     /// writes that texture (the shortcut in the module note).
     pub(crate) fn texback_read(&mut self, index: u32) {
-        if let Some(&id) = self.texback.slots.get(&index) {
-            if !self.texback.written.contains(&id) {
-                self.texback.written.push(id);
-            }
+        if let Some(&id) = self.texback.slots.get(&index)
+            && !self.texback.written.contains(&id)
+        {
+            self.texback.written.push(id);
         }
     }
 

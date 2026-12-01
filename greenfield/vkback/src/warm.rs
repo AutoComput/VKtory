@@ -44,11 +44,6 @@ impl Warm {
         self.known.len()
     }
 
-    /// Whether a draw used the pipeline with `key` in an earlier run (or this one).
-    pub fn is_known(&self, key: &[u8; 16]) -> bool {
-        self.known.contains(key)
-    }
-
     /// The title created pipeline `id` (key `key`): `Some(true)` known, `Some(false)` not, `None`
     /// when the list is not in yet (kept, and returned by `loaded` if it is known then).
     pub fn created(&mut self, id: u64, key: [u8; 16], info: &PipelineInfo) -> Option<bool> {

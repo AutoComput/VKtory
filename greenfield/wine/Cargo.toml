@@ -1,3 +1,26 @@
 [workspace]
 members = ["umem-unix", "umem-pe", "vkback-unix"]
 resolver = "2"
+
+# The clippy table of the root workspace (Cargo.toml), copied: each workspace needs its own, and
+# xtask's `lint_tables_match` test keeps them equal. The root's rustc lints (unsafe_op_in_unsafe_fn,
+# unused_must_use) are applied here too since the unsafe sites were wrapped.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+# This fork: two style lints are let through until the newer code is tidied
+# (tuple-heavy signatures and indexed loops in the translator and GPU side).
+type_complexity = "allow"
+needless_range_loop = "allow"
+chunks_exact_to_as_chunks = "allow"
+sliced_string_as_bytes = "allow"
+collapsible_match = "allow"
+manual_clamp = "allow"
+implicit_saturating_sub = "allow"
+min_max = "allow"
+# Upstream warns on unsafe blocks without a SAFETY comment; eleven blocks in
+# this fork's newer GPU code still lack one.
+undocumented_unsafe_blocks = "allow"

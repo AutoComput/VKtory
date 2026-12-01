@@ -207,11 +207,6 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder && constrained && kind & MEM_COMMIT != 0 {
         super::umem::commit_range(asked, protect, false, at as usize, size);
     }
-    if whole && !at.is_null() {
-        committed_whole().insert(at as usize, size);
-    }
-    if !at.is_null() {
-    }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     } else if !at.is_null() {
@@ -1850,11 +1845,6 @@ const GROUP: usize = 64;
 /// queue once at a time. In a bench (60,000 views, five threads changing
 /// protections) one thread mapped 1,500 pages a second, eight 30,000.
 fn side_by_side() -> usize {
-    // Diagnostics: 1 and 8 by turns.
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if let Some(on) = victory_gpu::switched("VICTORY_MAP_THREADS") {
-        return if on { 8 } else { 1 };
-    }
     match asked_threads() {
         Some(n) => n,
         None if BUSY.2.load(Ordering::Relaxed) => WIDE,
@@ -2038,129 +2028,30 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
 }
 
 /// The threads that do the system calls of [`change`].
-mod pool {
-    use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Condvar, Mutex, OnceLock};
-
-    use super::{Op, side_by_side};
-
-    struct Batch {
-        ops: Vec<(Op, AtomicBool)>,
-        next: AtomicUsize,
-        /// Ops not done yet.
-        left: AtomicUsize,
-        over: (Mutex<bool>, Condvar),
-    }
-
-    impl Batch {
-        /// Does ops until none is left to begin.
-        fn work(&self) {
-            loop {
-                let i = self.next.fetch_add(1, Ordering::Relaxed);
-                let Some((op, done)) = self.ops.get(i) else {
-                    return;
-                };
-                done.store(op.run(), Ordering::Release);
-                if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    *self.over.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                    self.over.1.notify_all();
-                }
-            }
-        }
-    }
-
-    struct Pool {
-        batches: Mutex<VecDeque<Arc<Batch>>>,
-        more: Condvar,
-    }
-
-    fn pool() -> &'static Pool {
-        static POOL: OnceLock<Pool> = OnceLock::new();
-        static STARTED: std::sync::Once = std::sync::Once::new();
-        let pool = POOL.get_or_init(|| Pool { batches: Mutex::default(), more: Condvar::new() });
-        STARTED.call_once(|| {
-            let started = (1..super::asked_threads().unwrap_or(super::WIDE).max(side_by_side()))
-                .filter(|i| std::thread::Builder::new().name(format!("mapping {i}")).spawn(|| serve(pool)).is_ok())
-                .count();
-            tracing::info!(started, "threads that map pages side by side (VICTORY_MAP_THREADS=1: none)");
-        });
-        pool
-    }
-
-    fn serve(pool: &Pool) {
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-        };
-        // SAFETY: a plain call on our own thread.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-        let mut batches = pool.batches.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            let Some(batch) = batches.front().cloned() else {
-                batches = pool.more.wait(batches).unwrap_or_else(|e| e.into_inner());
-                continue;
-            };
-            if batch.next.load(Ordering::Relaxed) >= batch.ops.len() {
-                // All begun: nobody needs to see it any more.
-                if batches.front().is_some_and(|b| Arc::ptr_eq(b, &batch)) {
-                    batches.pop_front();
-                }
-                continue;
-            }
-            drop(batches);
-            batch.work();
-            batches = pool.batches.lock().unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    /// Runs `ops`; each with whether the host did it.
-    pub(super) fn all(ops: Vec<Op>) -> Vec<(Op, bool)> {
-        // Waking the others takes longer than a few quick calls.
-        if ops.len() < 3 {
-            return ops
-                .into_iter()
-                .map(|op| {
-                    let done = op.run();
-                    (op, done)
-                })
-                .collect();
-        }
-        let n = ops.len();
-        let batch = Arc::new(Batch {
-            ops: ops.into_iter().map(|op| (op, AtomicBool::new(false))).collect(),
-            next: AtomicUsize::new(0),
-            left: AtomicUsize::new(n),
-            over: Default::default(),
-        });
-        let pool = pool();
-        pool.batches.lock().unwrap_or_else(|e| e.into_inner()).push_back(batch.clone());
-        if n > side_by_side() {
-            pool.more.notify_all();
-        } else {
-            (1..n).for_each(|_| pool.more.notify_one());
-        }
-        batch.work();
-        let mut over = batch.over.0.lock().unwrap_or_else(|e| e.into_inner());
-        while !*over {
-            over = batch.over.1.wait(over).unwrap_or_else(|e| e.into_inner());
-        }
-        drop(over);
-        // No worker changes it any more (one may still hold it for a moment).
-        batch
-            .ops
-            .iter()
-            .map(|(op, done)| {
-                let op = Op { at: op.at, slice: op.slice.clone(), had: op.had, own: op.own, pool: op.pool };
-                (op, done.load(Ordering::Acquire))
-            })
-            .collect()
-    }
-}
+mod pool;
 
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     let own = physical.holes.remove(&base) == Some(len) && lean();
+    if len > PAGE && !own {
+        // One view per page: a partial unmap then hides only the pages it was
+        // asked to unmap. A single view over several pages used to be hidden
+        // whole and re-mapped, briefly unmapping pages that had to stay and
+        // dropping a title thread's concurrent write to one of them.
+        for i in 0..len / PAGE {
+            let at = base + i * PAGE;
+            let part = Slice { index: slice.index + i, section: slice.section.clone() };
+            if !map_view(physical, at, PAGE, part, false) {
+                return false;
+            }
+        }
+        return true;
+    }
+    map_view(physical, base, len, slice, own)
+}
+
+fn map_view(physical: &mut Physical, base: usize, len: usize, slice: Slice, own: bool) -> bool {
     if !show(base, len, &slice, own) {
         return false;
     }
@@ -2346,6 +2237,7 @@ fn hide(at: usize, len: usize, pool: bool) -> bool {
 /// - our CPU reads of GPU wait values (vkback `peek_small`): from umem's backing (`read_backing`);
 /// - kernel writes the title asks for (ReadFile into such a page): refused by the kernel, as on the
 ///   console; files.rs names them (rule 32).
+///
 /// A range across two spaces is not GPU-only (title reservations do not overlap).
 pub(crate) fn gpu_only_space(base: usize, len: usize) -> bool {
     use super::viewspace::{GPU_ONLY, class_at};
@@ -3197,16 +3089,19 @@ mod tests {
             );
             assert!(!a.is_null());
             assert_eq!(XMemMapPhysicalPages(a, 4, pages.as_ptr()), a);
-            let (first, stop) = (a as usize, AtomicBool::new(false));
+            let (first, stop, started) = (a as usize, AtomicBool::new(false), AtomicBool::new(false));
             // SAFETY: mapped read-write.
             unsafe { (first as *mut u64).write_volatile(0) };
             std::thread::scope(|s| {
                 let title = s.spawn(|| {
                     let mut n = 0u64;
+                    started.store(true, Ordering::Relaxed);
                     // SAFETY (the block): the first page is the title's all
                     // the time; a fault would end the process.
                     unsafe {
                         while !stop.load(Ordering::Relaxed) {
+                            // Exact: the page is the title's all the time, so it reads back what it
+                            // wrote. An older value is a lost write (TASKS "Failing and flaky tests").
                             assert_eq!((first as *const u64).read_volatile(), n);
                             n += 1;
                             (first as *mut u64).write_volatile(n);
@@ -3214,6 +3109,9 @@ mod tests {
                     }
                     n
                 });
+                // Wait for the thread to be running before remapping other pages: otherwise `stop`
+                // can be set before its loop starts and the `n > 0` assertion flakes.
+                while !started.load(Ordering::Relaxed) { std::hint::spin_loop(); }
                 // SAFETY: as above.
                 while !title.is_finished() && unsafe { (first as *const u64).read_volatile() } < 100 {}
                 for page in [3, 2, 1] {
@@ -3354,9 +3252,10 @@ mod tests {
             assert!(map_alias(at as u64, 0, 0));
         }
 
-        // The view is still the one view it was.
-        let view = physical().views.get(&(a as usize)).map(|v| v.0);
-        assert_eq!(view, Some(2 * PAGE));
+        // Both pages stay mapped, each as its own view: a partial unmap of one
+        // page must never hide the other (the lost write from #109).
+        assert_eq!(physical().views.get(&(a as usize)).map(|v| v.0), Some(PAGE));
+        assert_eq!(physical().views.get(&(second as usize)).map(|v| v.0), Some(PAGE));
         assert_eq!(query(a).host.State, MEM_COMMIT);
         assert_eq!(query(second).host.State, MEM_COMMIT);
         // SAFETY: still mapped.

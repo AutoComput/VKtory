@@ -3,11 +3,15 @@ use super::*;
 
 impl Live {
     pub(super) fn present(&mut self, resources: &[u64]) {
+        // Debug trigger files are polled by `triggers.rs`, off this thread; take their bits once. A bit can come
+        // from a stat made before this thread removed the file (the work can outlast the 20 ms poll), so each
+        // use checks its file again; a probe frame in progress ends at the next present whatever the bits say.
+        let tr = self.triggers.take();
         let arm = self.frec.at_present(self.stats.presents, self.busy_us, self.be.prof_snap());
         self.store_poll();
         let mark_rdc = self.mark();
         let now = std::time::Instant::now();
-        if matches!(self.stats.presents, 1 | 2 | 3) {
+        if matches!(self.stats.presents, 1..=3) {
             let gap = now.duration_since(self.frame_started).as_secs_f64() * 1e3;
             (self.log)(&format!("vkback live: present {} after {gap:.0} ms; profile: {}", self.stats.presents, self.be.prof_report()));
             self.frec.prof_cleared();
@@ -113,7 +117,7 @@ impl Live {
                 rdc_template(&format!("{}-mark{n}-rdc", base.display()));
                 rdc_call(19, self.be.d.instance.handle());
                 self.rdc_on = true;
-            } else if rdc.exists() {
+            } else if tr & crate::triggers::RDC != 0 && rdc.exists() {
                 if rdc_template(&format!("{}-rdc", base.display())) {
                     rdc_call(19, self.be.d.instance.handle());
                     self.rdc_on = true;
@@ -122,8 +126,10 @@ impl Live {
                     (self.log)("vkback live: RenderDoc is not loaded (ENABLE_VULKAN_RENDERDOC_CAPTURE=1)");
                 }
             }
-            self.be.skip_file_at_present(&base, &mut |l| (self.log)(l));
-            self.toggles.at_present(&base, self.stats.presents, &mut |l| (self.log)(l));
+            if tr & crate::triggers::SKIP != 0 {
+                self.be.skip_file_at_present(&base, &mut |l| (self.log)(l));
+            }
+            self.toggles.at_present(&base, tr & crate::triggers::TOGGLE != 0, self.stats.presents, &mut |l| (self.log)(l));
             // `<shot>.gpuprof`: GPU time of the next frame by op class and title pipeline (gpuprof.rs).
             let gp = base.with_extension("gpuprof");
             // `VKB_FREC_ARM` (frec.rs): every frame of a window, reports kept for the slow ones only.
@@ -138,14 +144,14 @@ impl Live {
                 }
                 let _ = std::fs::remove_file(&gp);
             }
-            if arm.start || gp.exists() {
+            if arm.start || (tr & crate::triggers::GPUPROF != 0 && gp.exists()) {
                 self.be.gpu_prof_start();
                 self.gpuprof = true;
                 self.frec_window = arm.start;
             }
             // `<shot>.texcheck`: the texture contents against title memory now (`texcheck`).
             let tc = base.with_extension("texcheck");
-            if tc.exists() {
+            if tr & crate::triggers::TEXCHECK != 0 && tc.exists() {
                 let dir = base.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
                 for line in self.be.tex_check(&dir) {
                     (self.log)(&line);
@@ -154,7 +160,7 @@ impl Live {
             }
             // `<shot>.dump`: raw contents of the images it names by description (`dump`).
             let dp = base.with_extension("dump");
-            if let Ok(spec) = std::fs::read_to_string(&dp) {
+            if tr & crate::triggers::DUMP != 0 && let Ok(spec) = std::fs::read_to_string(&dp) {
                 for line in self.be.dump_images(&base, &spec) {
                     (self.log)(&line);
                 }
@@ -169,7 +175,7 @@ impl Live {
                 }
                 self.be.debug_ops(false);
                 let _ = std::fs::remove_file(&flag);
-            } else if flag.exists() {
+            } else if tr & crate::triggers::TRACE != 0 && flag.exists() {
                 self.trace = std::fs::File::create(base.with_extension("trace.txt")).ok();
                 self.be.debug_ops(true);
                 if let Some(t) = self.trace.as_mut() {
@@ -192,7 +198,7 @@ impl Live {
             (self.log)(&l);
         }
         // `<shot>.probe`: one frame's pixel history (pixprobe.rs), in per-op mode.
-        if let Some(base) = crate::envc!("VKB_LIVE_SHOT").ok().map(std::ffi::OsStr::new).map(std::path::PathBuf::from) {
+        if (tr & crate::triggers::PROBE != 0 || self.be.probe.is_some()) && let Some(base) = crate::envc!("VKB_LIVE_SHOT").ok().map(std::ffi::OsStr::new).map(std::path::PathBuf::from) {
             match self.be.probe_at_present(&base, &mut |l| (self.log)(l)) {
                 Some(true) => self.be.debug_ops(true),
                 Some(false) if self.trace.is_none() => self.be.debug_ops(false),

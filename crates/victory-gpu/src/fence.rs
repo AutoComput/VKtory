@@ -98,7 +98,7 @@ pub(crate) extern "system" fn create(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     let _creation = crate::record::creation!(crate::record::Entry::CreateFence, _this, out, initial, flags, crate::record::Bytes::of(iid, 1));
     tracing::debug!(initial, flags, "fence");
     let fence = Box::new(Fence {
@@ -139,7 +139,7 @@ pub(crate) extern "system" fn completed(this: This) -> u64 {
 /// The title's `GetCompletedValue`.
 extern "system" fn completed_called(this: This) -> u64 {
     let value = completed(this);
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::timeline::polled(this as usize, value);
     value
 }
@@ -152,12 +152,12 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         }
         return S_OK;
     }
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::timeline::told("an event asked for", this as usize, value);
     // A null event: block until vkback's fence watcher (`crate::vklive`) moves the fence there.
     if event.is_null() {
         drop(waiters);
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(windows)]
         let _counted = BlockWait(std::time::Instant::now());
         let started = std::time::Instant::now();
         while fence.value.load(Ordering::Acquire) < value {
@@ -169,13 +169,13 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         }
         return S_OK;
     }
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     WAITS[2].fetch_add(1, Ordering::Relaxed);
     waiters.push((value, event as usize));
     S_OK
 }
 /// Standalone (`crate::vklive`): the GPU has reached `value`; the fence moves only forward.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn reach(this: This, value: u64) {
     if this.is_null() || completed(this) >= value {
         return;
@@ -184,13 +184,13 @@ pub(crate) fn reach(this: This, value: u64) {
 }
 
 /// Standalone: blocking fence waits (count, µs), event waits (count) since start.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) static WAITS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 struct BlockWait(std::time::Instant);
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 impl Drop for BlockWait {
     fn drop(&mut self) {
         WAITS[0].fetch_add(1, Ordering::Relaxed);
@@ -201,7 +201,7 @@ impl Drop for BlockWait {
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
@@ -215,9 +215,9 @@ pub(crate) fn set(this: This, value: u64) {
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::FenceSignal, this, value);
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     if crate::vklive::fence_log() {
         tracing::info!(fence = format_args!("{this:?}"), value, now = completed(this), "fence log: CPU signal");
     }

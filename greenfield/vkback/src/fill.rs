@@ -333,7 +333,7 @@ impl VulkanBackend {
         {
             let Some(tm) = self.tm.as_ref() else { return Ok(Prepared::Never) };
             // The fill reads these bytes for the work being recorded (map-order counter).
-            crate::maporder::check(address, tiled_bytes);
+            crate::maporder::check(address, tiled_bytes, crate::maporder::FILL);
             let mut at = 0u64;
             let mut gap = None;
             while at < tiled_bytes {
@@ -514,7 +514,8 @@ impl VulkanBackend {
                     byte_copies.push((z.buf, vk::BufferCopy { src_offset: 0, dst_offset: lin_off + l, size: n }));
                     continue;
                 }
-                let Some(g) = tm.locate_span(address + t, n).filter(|g| g.remaining >= n) else {
+                // Not `locate_span`: the whole range was counted as FILL above.
+                let Some(g) = tm.m.locate_span((address + t) as usize, n).filter(|g| g.remaining >= n) else {
                     self.note("texture byte run not in one umem buffer (no GPU fill)", || format!("{address:#x}+{t:#x} len {n} fmt {} {}x{}", info.format, info.width, info.height));
                     // Where its mappings lie can change with the title's next commit.
                     return Ok(Prepared::NotNow(self.tm.as_ref().map_or(vec![], |t| t.backing_held(address, tiled_bytes))));
@@ -538,10 +539,10 @@ impl VulkanBackend {
             }
             // The piece's runs: in the host-visible run ring (live), else a buffer of their own.
             let bytes = words.len() as u64 * 4;
-            if self.live && self.run_ring.is_none() {
-                if let Ok(b) = self.d.buffer(64 << 20, vk::BufferUsageFlags::STORAGE_BUFFER, true) {
-                    self.run_ring = Some((b, arena::Ring::new(64 << 20)));
-                }
+            if self.live && self.run_ring.is_none()
+                && let Ok(b) = self.d.buffer(64 << 20, vk::BufferUsageFlags::STORAGE_BUFFER, true)
+            {
+                self.run_ring = Some((b, arena::Ring::new(64 << 20)));
             }
             let tag = self.serial + 1;
             let rb_addr = match self.run_ring.as_mut().and_then(|(b, r)| r.alloc(bytes, tag).map(|off| (b.ptr, b.addr, off))) {
@@ -672,11 +673,22 @@ impl VulkanBackend {
         }
     }
 
+    /// [`record_fill_phases`] inside a gpuprof span of its own: a mark's time runs to the next mark of the
+    /// same `cb_gen`, and the setup or taped buffer is not the open list's, so the fills take a generation
+    /// of their own and the list's marks after them a new one (no span pairs across the two buffers).
+    pub(crate) fn record_fill_phases_marked(&mut self, cb: vk::CommandBuffer, work: &[FillWork]) {
+        self.cb_gen += 1;
+        self.mark(cb, "op: texture refresh");
+        self.record_fill_phases(cb, work);
+        self.mark(cb, "end");
+        self.cb_gen += 1;
+    }
+
     /// Replay: the fills as one submission, waited for.
     pub(crate) fn record_fill_phases_now(&mut self, work: &[FillWork]) -> Result<(), String> {
         self.record_setup(|_, _| {})?;
         let Some(cb) = self.setup else { return Err("no setup command buffer".into()) };
-        self.record_fill_phases(cb, work);
+        self.record_fill_phases_marked(cb, work);
         Ok(())
     }
 
@@ -812,6 +824,7 @@ pub(crate) fn record_detile(d: &impl DetileCmds, layout: vk::PipelineLayout, cb:
 /// The commands `record_detile` records: through the tape (`tape::Tape`, which a taped buffer needs) or straight
 /// to the device (`dev::Dev`, one-shots).
 pub(crate) trait DetileCmds {
+    #[allow(clippy::too_many_arguments)]
     unsafe fn cmd_pipeline_barrier(&self, cb: vk::CommandBuffer, s: vk::PipelineStageFlags, t: vk::PipelineStageFlags, dep: vk::DependencyFlags, m: &[vk::MemoryBarrier<'_>], b: &[vk::BufferMemoryBarrier<'_>], i: &[vk::ImageMemoryBarrier<'_>]);
     unsafe fn cmd_bind_pipeline(&self, cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, p: vk::Pipeline);
     unsafe fn cmd_push_constants(&self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, stages: vk::ShaderStageFlags, offset: u32, c: &[u8]);
@@ -893,7 +906,7 @@ mod tests {
     use frame::d3d::ResourceDesc;
     use frame::texture::{TexKey, TextureInfo};
 
-    /// tex-diff (vk-texdiff --shapes): a 256x256 R8 texture with its full chain (rec5 placed 0xb45fbc000)
+    /// A 256x256 R8 texture with its full chain (rec5 placed 0xb45fbc000)
     /// has runs off 4 bytes in its small levels. Word runs and byte runs together copy exactly what the
     /// CPU detile gives, and the word runs alone are what detile.comp may take.
     #[test]
@@ -902,7 +915,7 @@ mod tests {
             let desc = ResourceDesc { dimension: 3, alignment: 0, width: 256, height: 256, depth_or_array: 1, mips: 0, format, samples: 1, quality: 0, layout, flags: 0 };
             let info = TextureInfo::build(TexKey::Object(1), desc, Some(0x10000), None, 0).unwrap();
             let frame::texture::Source::TitleMemory { tiled_bytes, .. } = info.source else { panic!() };
-            let tiled: Vec<u8> = (0..tiled_bytes).map(|i| (i * 31 >> 3) as u8).collect();
+            let tiled: Vec<u8> = (0..tiled_bytes).map(|i| ((i * 31) >> 3) as u8).collect();
             let want = info.detile(&tiled).unwrap();
             let (words, bytes) = split_runs(info.detile_runs().unwrap());
             assert!(!bytes.is_empty(), "fmt {format} layout {layout:#x}: no byte runs");
@@ -950,7 +963,7 @@ mod tests {
             let desc = ResourceDesc { dimension: 3, alignment: 0, width: w, height: h, depth_or_array: 1, mips: 0, format, samples: 1, quality: 0, layout, flags: 0 };
             let info = TextureInfo::build(TexKey::Object(1), desc, Some(0x10000), None, 0).unwrap();
             let frame::texture::Source::TitleMemory { tiled_bytes, .. } = info.source else { panic!() };
-            let tiled: Vec<u8> = (0..tiled_bytes).map(|i| (i * 2654435761 >> 13) as u8).collect();
+            let tiled: Vec<u8> = (0..tiled_bytes).map(|i| ((i * 2654435761) >> 13) as u8).collect();
             let want = info.detile(&tiled).unwrap();
             let (words, bytes) = split_runs(info.detile_runs().unwrap());
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;

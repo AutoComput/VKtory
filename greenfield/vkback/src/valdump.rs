@@ -74,8 +74,8 @@ pub fn init(d: &crate::dev::Dev) {
         w[1] = u32::MAX;
         w[4] = MAGIC;
         let r = Dump { addr: b.addr, ptr: b.ptr as usize, size, prefix };
-        // The buffer lives as long as the process (debug run).
-        std::mem::forget(b);
+        // The buffer lives as long as the process (debug run): `b` has no Drop, nothing frees it.
+        let _ = b;
         Some(r)
     });
 }

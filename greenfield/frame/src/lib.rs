@@ -1,3 +1,4 @@
+#![deny(unsafe_op_in_unsafe_fn)]
 //! `frame`: the replay skeleton for "one frame of the title on Vulkan".
 //!
 //! A native Linux replayer walks a console-level capture (`vicrec`) and
@@ -31,17 +32,12 @@ pub mod gfx;
 pub mod hostbin;
 pub mod indirect;
 pub mod issues;
-pub mod memrestore;
 pub mod logb;
 pub mod objects;
 pub mod passes;
-pub mod rawdesc;
 pub mod rd;
 pub mod texture;
 pub mod tiling;
-pub mod vkformat;
-pub mod replay;
 pub mod scan;
-pub mod snapshot;
 pub mod stats;
 pub mod views;

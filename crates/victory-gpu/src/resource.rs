@@ -648,7 +648,7 @@ impl Memory {
             NonNull::new(alloc(layout.size(), attributes).cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
         // SAFETY: the allocator handed out `size` bytes.
         unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(windows)]
         crate::record::noted(ptr.as_ptr() as u64);
         Ok(Memory {
             ptr,
@@ -713,7 +713,7 @@ pub(crate) extern "system" fn create_heap(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     let _creation = crate::record::creation!(crate::record::Entry::CreateHeap, _this, out, crate::record::Bytes::of(desc, 1), crate::record::Bytes::of(iid, 1));
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
@@ -818,6 +818,7 @@ fn resource<'a>(this: This) -> &'a Resource {
     unsafe { &*this.cast::<Resource>() }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hand_out_resource(
     desc: ResourceDesc,
     heap: HeapProperties,
@@ -856,7 +857,7 @@ pub(crate) extern "system" fn create_committed(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     let _creation = crate::record::creation!(crate::record::Entry::CreateCommitted, _this, out, crate::record::Bytes::of(heap, 1), heap_flags, crate::record::Bytes::of(desc, 1), state, crate::record::Bytes(clear.cast(), 20), crate::record::Bytes::of(iid, 1));
     // SAFETY: the title passes both descriptions (null is tolerated).
     let (Some(&heap), Some(&desc)) = (unsafe { (heap.as_ref(), desc.as_ref()) }) else {
@@ -908,7 +909,7 @@ pub(crate) extern "system" fn create_committed3(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     let _creation = crate::record::creation!(crate::record::Entry::CreateCommitted3, this, out, crate::record::Bytes::of(heap, 1), heap_flags, crate::record::Bytes::of(desc, 1), _layout, crate::record::Bytes(clear.cast(), 20), _protected, _castable_count, crate::record::Bytes::of(_castable, _castable_count as usize), crate::record::Bytes::of(iid, 1));
     const COMMON: u32 = 0;
     create_committed(this, heap, heap_flags, desc, COMMON, clear, iid, out)
@@ -930,7 +931,7 @@ pub(crate) extern "system" fn register_page_pool(
     pages: u32,
     out: *mut usize,
 ) -> HRESULT {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     let _creation = crate::record::creation!(crate::record::Entry::RegisterPagePool, _this, out, address, pages);
     if out.is_null() || pages == 0 || !address.is_multiple_of(KIB_64) {
         return E_INVALIDARG;
@@ -945,7 +946,7 @@ pub(crate) extern "system" fn register_page_pool(
 
 /// Device method 0x258.
 pub(crate) extern "system" fn unregister_page_pool(_this: This, handle: usize) -> HRESULT {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::UnregisterPagePool, _this, handle);
     match page_pools().get_mut(handle.wrapping_sub(1)) {
         Some(pool @ Some(_)) => {
@@ -972,7 +973,7 @@ pub(crate) extern "system" fn create_at_address(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     let _creation = crate::record::creation!(crate::record::Entry::CreateAtAddress, _this, out, address, crate::record::Bytes::of(desc, 1), layout, crate::record::Bytes(clear.cast(), 20), crate::record::Bytes::of(iid, 1));
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
@@ -1052,7 +1053,7 @@ pub(crate) extern "system" fn create_placed(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     let _creation = crate::record::creation!(crate::record::Entry::CreatePlaced, _this, out, heap, offset, crate::record::Bytes::of(desc, 1), state, crate::record::Bytes(clear.cast(), 20), crate::record::Bytes::of(iid, 1));
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {

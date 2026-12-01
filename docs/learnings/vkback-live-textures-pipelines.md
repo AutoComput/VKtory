@@ -63,7 +63,8 @@ VKB_MODE=2 (standalone), 100-150 s each.
 - Console linear = rows of 256 bytes, the same as RADV's linear row pitch for these formats
   (`vkGetImageSubresourceLayout` agreed in every checked case). A `LINEAR` VkImage bound to
   umem's VkDeviceMemory at the texture's offset needs no fill at all (`umem::memory_of`;
-  `PREINITIALIZED -> GENERAL` keeps the contents).
+  until 2026-12-01 `PREINITIALIZED -> GENERAL`; since the opaque-fd export an external-family acquire,
+  below).
 - **Pool views are 64 KiB mappings each**: a 3840x2160 linear texture had only 64 KiB of "one
   mapping" behind it (188 refusals in tex-r3). `memory_of` now joins following mappings that
   continue in the same chunk.
@@ -74,6 +75,32 @@ VKB_MODE=2 (standalone), 100-150 s each.
   or a block-compressed format. *Inconclusive*.
 - Shortcut: an in-place image keeps the memory it was bound to; a remap of its pages is not
   followed.
+- **Which external handle type an image over umem memory can have (RADV, Mesa 26.3.1, 2026-12-01).**
+  *Solid* (probes in <scratch>/linear-inplace/probe, Mesa source, VVL). An image bound to exported memory
+  must declare one of the memory's export types (VUID-vkBindImageMemory-memory-02728), and *every* export
+  bit of the memory must be supported for the image's parameters
+  (VUID-VkExportMemoryAllocateInfo-handleTypes-09860; VVL queries each bit). RADV offers DMA_BUF images
+  only with `DRM_FORMAT_MODIFIER_EXT` tiling (radv_formats.c `get_external_image_format_properties`;
+  LINEAR and OPTIMAL return FORMAT_NOT_SUPPORTED for every format), and every external image whose
+  tiling is not LINEAR requires a dedicated allocation (radv_device.c; VUID-vkBindImageMemory-image-01445),
+  modifier LINEAR included. So no image can be bound validly over a suballocated chunk that exports
+  DMA_BUF; that is why PR 30's query failed for every linear texture (in place 0, issue #121). LINEAR +
+  OPAQUE_FD is offered for every linear colour format checked, without a dedicated allocation, and
+  RADV's opaque fd is the same amdgpu dma-buf (`/proc/self/fd` link `/dmabuf:`, mmap works). Since
+  2026-12-01 (issue #121): umem exports OPAQUE_FD only (`umem::EXPORT`, windows and chunk buffers
+  too; the fd checked to be a dma-buf per chunk, loud error otherwise). House validation run: in place
+  12,556 of 20,995 again, VUID list unchanged; boat start 15,000 of 24,000; picture gates prison and boat pass;
+  boat frame rate and texture-refresh GPU time unchanged (refresh is ~0.1-0.4 ms either way).
+- An external image must start UNDEFINED (VUID-VkImageCreateInfo-pNext-01443). The in-place image is
+  acquired from `VK_QUEUE_FAMILY_EXTERNAL` in GENERAL (clean under VVL; a HOST-stage barrier cannot
+  carry a queue family transfer). No spec text found that promises this keeps the bytes of an image
+  created over memory nobody released: it relies on RADV linear images having no metadata, so neither
+  the acquire nor a transition does any work. Not checked per texture yet: a texcheck in-place pass
+  (branch greenfield/linear-inplace, not merged) stopped the renderer when triggered (TASKS "In-place linear
+  textures: contents check").
+- DRM-modifier tiling with MUTABLE_FORMAT also needs a VkImageFormatListCreateInfo
+  (VUID-VkImageCreateInfo-tiling-02353), and its subresource layout is queried with the
+  MEMORY_PLANE_0 aspect.
 
 ## Pipelines off the submit thread (2026-11-26)
 

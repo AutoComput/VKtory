@@ -38,7 +38,7 @@ pub(crate) extern "system" fn create(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     let _creation = crate::record::creation!(crate::record::Entry::CreateQueryHeap, _this, out, crate::record::Bytes::of(desc, 1), crate::record::Bytes::of(iid, 1));
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {

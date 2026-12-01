@@ -24,6 +24,22 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+#[cfg(test)]
+thread_local! {
+    /// Test hook: make `hard_link` fail on this thread, so the copy fallback runs on any filesystem
+    /// (NTFS's 1024-link limit is only one way to reach that failure). Per thread: tests run in parallel.
+    static FAIL_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `std::fs::hard_link`, except where a test made it fail (`FAIL_LINK`).
+fn hard_link(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_LINK.with(|f| f.get()) {
+        return Err(std::io::Error::other("hard link failure injected by a test"));
+    }
+    std::fs::hard_link(from, to)
+}
+
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text,
@@ -294,7 +310,7 @@ fn commit(
             Source::Data(data) => write(path, data)?,
             // Files are never changed in place, so sharing one is safe.
             Source::Kept(from) => {
-                std::fs::hard_link(from, &path).or_else(|_| write(path, &std::fs::read(from)?))?
+                hard_link(from, &path).or_else(|_| write(path, &std::fs::read(from)?))?
             }
         }
         step();
@@ -375,6 +391,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -999,10 +1016,59 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
     let call = savelog::start("SubmitUpdateAsync");
-    let outcome = get(update).map_or(E_INVALIDARG, Update::submit);
     let detail = update_detail(update);
-    let hr = xasync::finished(block, (&raw const SUBMIT).cast(), outcome);
-    call.end(hr, format_args!("{detail} outcome={:#010x} queue={}", outcome as u32, queue_of(block)))
+    let Some(u) = get(update).cloned() else {
+        let hr = xasync::finished(block, (&raw const SUBMIT).cast(), E_INVALIDARG);
+        call.end(hr, format_args!("{detail} outcome={:#010x} queue={}", E_INVALIDARG as u32, queue_of(block)));
+        return hr;
+    };
+    // The title's thread is not blocked on the writes and fsync: the submit runs on a thread of
+    // `pending_with`, which completes the async call when it is done. Submits apply in the order
+    // the title made them (`SubmitTurn`): each builds on the version before it, so a later one
+    // finishing first would let the earlier one's blobs win.
+    let turn = SubmitTurn::take();
+    let done = savelog::start("SubmitUpdateAsync done");
+    let done_detail = detail.clone();
+    let hr = xasync::pending_with(block, (&raw const SUBMIT).cast(), move || {
+        let outcome = turn.wait_and(|| u.submit());
+        done.end(outcome, format_args!("{done_detail} outcome={:#010x}", outcome as u32));
+        if outcome < 0 { Err(outcome) } else { Ok(Vec::new()) }
+    });
+    call.end(hr, format_args!("{detail} pending queue={}", queue_of(block)))
+}
+
+/// A submit's place in the order the title made the calls: the next submit runs only after
+/// every earlier one finished (successfully or not).
+struct SubmitTurn(u64);
+
+/// (next ticket to hand out, ticket whose turn it is) and the wake-up for the waiting submits.
+static SUBMIT_TURNS: (Mutex<(u64, u64)>, std::sync::Condvar) = (Mutex::new((0, 0)), std::sync::Condvar::new());
+
+impl SubmitTurn {
+    /// On the title's thread, at the call: the next place.
+    fn take() -> SubmitTurn {
+        let mut t = SUBMIT_TURNS.0.lock().unwrap_or_else(|e| e.into_inner());
+        t.0 += 1;
+        SubmitTurn(t.0 - 1)
+    }
+
+    /// Waits for this place, runs `f`, then hands the turn on (also when `f` panics).
+    fn wait_and(self, f: impl FnOnce() -> HRESULT) -> HRESULT {
+        struct Next;
+        impl Drop for Next {
+            fn drop(&mut self) {
+                SUBMIT_TURNS.0.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+                SUBMIT_TURNS.1.notify_all();
+            }
+        }
+        let mut t = SUBMIT_TURNS.0.lock().unwrap_or_else(|e| e.into_inner());
+        while t.1 != self.0 {
+            t = SUBMIT_TURNS.1.wait(t).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(t);
+        let _next = Next;
+        f()
+    }
 }
 
 /// An update's container, display name and blob changes, for the save log.
@@ -1204,35 +1270,24 @@ mod tests {
         }
     }
 
-    /// A kept blob that cannot be hard-linked (NTFS allows 1024 links to a
-    /// file) is copied into the new version with its exact bytes.
-    #[cfg(windows)]
+    /// A kept blob that cannot be hard-linked is copied into the new version with its exact bytes.
+    /// The failure is injected, so this runs on any filesystem (no NTFS 1024-link limit needed).
     #[test]
-    fn a_kept_blob_past_the_link_limit_is_copied() {
+    fn a_kept_blob_that_cannot_be_linked_is_copied() {
         let dir = tempfile::tempdir().unwrap();
-        let links = tempfile::tempdir().unwrap();
         let root = dir.path();
-        assert_eq!(
-            update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]),
-            S_OK
-        );
-        const NTFS: &str = "the temp folder must be on NTFS, which allows 1024 links to a file";
+        assert_eq!(update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
         let old_b = container_dir(root, "Slot").join("v1").join("1");
-        for i in 0..1023 {
-            std::fs::hard_link(&old_b, links.path().join(i.to_string())).expect(NTFS);
-        }
-        let full = std::fs::hard_link(&old_b, links.path().join("full")).expect_err(NTFS);
-        assert_eq!(full.kind(), std::io::ErrorKind::TooManyLinks, "{NTFS}");
 
+        super::FAIL_LINK.with(|f| f.set(true));
         assert_eq!(update(root, "two", &[("a", Some("new a"))]), S_OK);
+        super::FAIL_LINK.with(|f| f.set(false));
 
-        let new = (
-            "two".into(),
-            vec![("a".into(), "new a".into()), ("b".into(), "old b".into())],
-        );
-        assert_eq!(state(root), Some(new));
+        let want = ("two".into(), vec![("a".into(), "new a".into()), ("b".into(), "old b".into())]);
+        assert_eq!(state(root), Some(want));
         assert!(!old_b.exists());
-        assert_eq!(std::fs::read(links.path().join("0")).unwrap(), b"old b");
+        let copied = container_dir(root, "Slot").join("v2").join("1");
+        assert_eq!(std::fs::read(&copied).unwrap(), b"old b");
     }
 
     #[test]

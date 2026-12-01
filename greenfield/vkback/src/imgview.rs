@@ -4,7 +4,7 @@
 use crate::*;
 
 impl VulkanBackend {
-    pub(crate) fn view_for(&mut self, key: ViewKey, depth: bool, _sample: bool) -> Result<vk::ImageView, String> {
+    pub(crate) fn view_for(&mut self, key: ViewKey, depth: bool) -> Result<vk::ImageView, String> {
         if let Some(v) = self.views.get(&key) {
             return Ok(*v);
         }
@@ -37,28 +37,5 @@ impl VulkanBackend {
     /// Takes the views made of `image` out of the view cache (to retire them with it).
     pub(crate) fn take_views(&mut self, image: vk::Image) -> Vec<vk::ImageView> {
         self.views_of.remove(&image).unwrap_or_default().iter().filter_map(|k| self.views.remove(k)).collect()
-    }
-
-    /// A 1x1(x1) image standing in for a null view of dimension `dim` (D3D view dimension numbers).
-    pub(crate) fn null_view(&mut self, dim: u32, storage: bool) -> Result<vk::ImageView, String> {
-        if let Some((_, v)) = self.nulls.get(&(dim, storage)) {
-            return Ok(*v);
-        }
-        let (dimension, layers, ty) = match dim {
-            2 => (2, 1, vk::ImageViewType::TYPE_1D),
-            3 => (2, 1, vk::ImageViewType::TYPE_1D_ARRAY),
-            5 | 7 => (3, 1, vk::ImageViewType::TYPE_2D_ARRAY),
-            8 => (4, 1, vk::ImageViewType::TYPE_3D),
-            9 => (3, 6, vk::ImageViewType::CUBE),
-            10 => (3, 6, vk::ImageViewType::CUBE_ARRAY),
-            _ => (3, 1, vk::ImageViewType::TYPE_2D),
-        };
-        let desc = ResourceDesc { dimension, alignment: 0, width: 1, height: 1, depth_or_array: layers, mips: 1, format: 28, samples: 1, quality: 0, layout: 0, flags: 4 };
-        let img = self.make_image(&desc, 0, None)?;
-        let lc = if ty == vk::ImageViewType::TYPE_2D_ARRAY || ty == vk::ImageViewType::TYPE_1D_ARRAY { 1 } else { layers as u32 };
-        let key = ViewKey { image: img.image, ty, fmt: img.fmt, mip: 0, mips: 1, layer: 0, layers: lc, min_lod: 0, comps: 0 };
-        let v = self.view_for(key, false, false)?;
-        self.nulls.insert((dim, storage), (img, v));
-        Ok(v)
     }
 }

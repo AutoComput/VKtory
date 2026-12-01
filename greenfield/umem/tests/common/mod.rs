@@ -86,8 +86,8 @@ impl Drop for Harness {
     }
 }
 
-pub unsafe fn rd(a: usize) -> u32 { std::ptr::read_volatile(a as *const u32) }
-pub unsafe fn wr(a: usize, v: u32) { std::ptr::write_volatile(a as *mut u32, v) }
+pub unsafe fn rd(a: usize) -> u32 { unsafe { std::ptr::read_volatile(a as *const u32) }}
+pub unsafe fn wr(a: usize, v: u32) { unsafe { std::ptr::write_volatile(a as *mut u32, v) }}
 
 /// Is the first byte at `a` readable (without faulting)? Linux: write(2) to a pipe; Windows: the
 /// page's state and protection.

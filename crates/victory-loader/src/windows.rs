@@ -422,7 +422,17 @@ impl LoadedImage {
                 let entry: Entry =
                     unsafe { std::mem::transmute(self.base() + self.info.entry_rva as usize) };
                 // SAFETY: forwarded from the caller of `spawn_main`.
-                Ok(unsafe { entry(std::ptr::null_mut()) })
+                let code = unsafe { entry(std::ptr::null_mut()) };
+                // The title's entry point returning with 1 is one of the exit paths under
+                // investigation (issue #16). Catch it before the process tears down and log what the
+                // other title threads were in, with module+rva frames naming the last HLE calls.
+                // Only for a failure code: a normal quit returns 0 and needs no dump.
+                #[cfg(feature = "diagnostics")]
+                if code != 0 {
+                    tracing::info!(code, "title entry returned: stacks of the other title threads");
+                    crate::dump_stacks();
+                }
+                Ok(code)
             })
             .context("spawning title main thread")
     }

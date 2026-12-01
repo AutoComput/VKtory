@@ -187,13 +187,13 @@ impl VulkanBackend {
     /// hair draws.
     pub(crate) fn watch_save(&mut self, words: &[u32]) {
         let Ok(dir) = crate::envc!("VKB_WATCH_SAVE") else { return };
-        self.watch_roots(&dir, false);
+        self.watch_roots(dir, false);
         if self.watch_saved >= 2 {
             return;
         }
         let n = self.watch_saved;
         self.watch_saved += 1;
-        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::create_dir_all(dir);
         let mut seen = std::collections::BTreeSet::new();
         for (wi, w) in words.iter().copied().enumerate().filter(|&(_, w)| w != 0 && w < (1 << 26)) {
             for k in w / 32..w / 32 + 64 {

@@ -343,7 +343,7 @@ impl Ctx {
     /// bufview.rs unchanged but for the sink).
     fn buf_view(&self, j: &BufJob, mem: Option<&umem::Memory>, out: &mut Sink, notes: &mut Notes) -> Located {
         let (index, addr, len) = (j.index, j.addr, j.len);
-        crate::maporder::check(addr, len);
+        crate::maporder::check(addr, len, crate::maporder::DESC);
         let Some(loc) = mem.and_then(|m| m.locate_span(addr as usize, len)) else {
             // Null, not the slot's previous view.
             self.null_slot(out, index, j.null_mask);

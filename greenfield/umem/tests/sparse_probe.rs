@@ -7,27 +7,34 @@ use umem::*;
 
 const BIAS: u64 = 0xffff_a000_0000_0000;
 
-unsafe fn sparse_buffer(h: &Harness, size: u64, want: u64) -> std::result::Result<(vk::Buffer, u64), String> {
+fn sparse_buffer(h: &Harness, size: u64, want: u64) -> std::result::Result<(vk::Buffer, u64), String> {
     let d = h.mem.device();
     let mut bcap = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(want);
     let mut ci = vk::BufferCreateInfo::default().size(size)
         .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY)
         .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::STORAGE_BUFFER);
     if want != 0 { ci = ci.push_next(&mut bcap); }
-    let b = d.create_buffer(&ci, None).map_err(|e| format!("create sparse buffer ({} MiB): {e:?}", size >> 20))?;
-    let da = d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b));
+    // SAFETY: `ci` was built above with the sparse and capture-replay flags the device supports.
+    let b = unsafe { d.create_buffer(&ci, None) }.map_err(|e| format!("create sparse buffer ({} MiB): {e:?}", size >> 20))?;
+    // SAFETY: the buffer was created with SHADER_DEVICE_ADDRESS usage.
+    let da = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b)) };
     Ok((b, da))
 }
 
-unsafe fn bind(h: &Harness, buf: vk::Buffer, at: u64, mem: vk::DeviceMemory, moff: u64, len: u64) -> std::result::Result<(), String> {
+fn bind(h: &Harness, buf: vk::Buffer, at: u64, mem: vk::DeviceMemory, moff: u64, len: u64) -> std::result::Result<(), String> {
     let d = h.mem.device();
     let binds = [vk::SparseMemoryBind { resource_offset: at, size: len, memory: mem, memory_offset: moff, flags: vk::SparseMemoryBindFlags::empty() }];
     let bi = [vk::SparseBufferMemoryBindInfo::default().buffer(buf).binds(&binds)];
     let info = [vk::BindSparseInfo::default().buffer_binds(&bi)];
-    let fence = d.create_fence(&vk::FenceCreateInfo::default(), None).unwrap();
-    let r = d.queue_bind_sparse(h.queue, &info, fence).map_err(|e| format!("bind: {e:?}"));
-    if r.is_ok() { d.wait_for_fences(&[fence], true, u64::MAX).unwrap(); }
-    d.destroy_fence(fence, None);
+    // SAFETY: the fence is unsignalled and owned by this call.
+    let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.unwrap();
+    // SAFETY: the binds address a sparse buffer and memory made by this harness, at aligned offsets.
+    let r = unsafe { d.queue_bind_sparse(h.queue, &info, fence) }.map_err(|e| format!("bind: {e:?}"));
+    if r.is_ok() {
+        // SAFETY: the fence belongs to this call, which is the only submitter to it.
+        unsafe { d.wait_for_fences(&[fence], true, u64::MAX) }.unwrap();
+    }
+    unsafe { d.destroy_fence(fence, None) };
     r
 }
 

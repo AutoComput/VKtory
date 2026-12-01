@@ -1,6 +1,6 @@
 //! Live driver: the title's GPU calls as they happen (the recorder's event
 //! stream, handed over in batches by the Wine side), replayed on
-//! [`VulkanBackend`] the way [`frame::replay::Replayer`] replays a capture.
+//! [`VulkanBackend`].
 //!
 //! Differences to the capture replay, all because the title is running:
 //! - Title memory is real: umem maps the title's GPU heaps, so buffers,
@@ -23,7 +23,7 @@ use frame::decode::{self, Call, Create};
 use frame::objects::{Kind, ObjectTable};
 use frame::scan::SlotRead;
 use frame::texture::{self, TexKey, TextureInfo};
-use frame::views::{Resolved, TargetRecord, ViewTable};
+use frame::views::{ResolvedRef, TargetRecord, ViewTable};
 use crate::fx::{FxNew, HashMap};
 use std::sync::{Arc, Mutex};
 use vicrec::event::{Entry, Event, Parsed};
@@ -49,7 +49,7 @@ fn container_queue(job: Box<dyn FnOnce() + Send>) {
         });
         Mutex::new(tx)
     });
-    let _ = umem::lockwait::lock(&tx).unwrap_or_else(|p| p.into_inner()).send(job);
+    let _ = umem::lockwait::lock(tx).unwrap_or_else(|p| p.into_inner()).send(job);
 }
 
 /// The mark on a slot read the PE side left out (victory-gpu `record::DEDUPED`).
@@ -229,6 +229,8 @@ pub struct Live {
     rdc_on: bool,
     /// `<shot>.toggle`: runtime switches set mid-run (switches.rs).
     toggles: crate::switches::Toggles,
+    /// Debug trigger files, polled off the renderer thread (triggers.rs).
+    triggers: crate::triggers::Triggers,
     /// `<shot>.gpuprof`: 1 while the profiled frame records (gpuprof.rs).
     gpuprof: bool,
     /// `VKB_NO_RTBUILD`: structure-builder pipelines put on the skip list.
@@ -372,6 +374,7 @@ impl Live {
             present_hint: None,
             rdc_on: false,
             toggles: Default::default(),
+            triggers: crate::triggers::Triggers::new(crate::triggers::base()),
             gpuprof: false,
             builders_left_out: 0,
             frec: crate::frec::Rec::new(),
@@ -454,16 +457,14 @@ impl Live {
         for i in &d.items {
             let Item::Event { kind, seq, at } = i else { continue };
             let e = Event { kind: *kind, seq: *seq, payload: &d.bytes[at.clone()] };
-            if let Parsed::Call { entry, this, args } = e.parse() {
-                if entry == Entry::Signal as u16 {
-                    if let Ok(rec) = decode::decode_call(entry, this, args) {
-                        if let Call::Signal { fence, value } = rec.call {
-                            let serial = self.be.submitted_serial();
-                            if let Some(f) = self.on_signal.as_mut() {
-                                f(serial, fence, value);
-                            }
-                        }
-                    }
+            if let Parsed::Call { entry, this, args } = e.parse()
+                && entry == Entry::Signal as u16
+                && let Ok(rec) = decode::decode_call(entry, this, args)
+                && let Call::Signal { fence, value } = rec.call
+            {
+                let serial = self.be.submitted_serial();
+                if let Some(f) = self.on_signal.as_mut() {
+                    f(serial, fence, value);
                 }
             }
         }
@@ -531,22 +532,22 @@ impl Live {
                             self.obj(c.made, e.seq);
                             // The layout is made before the title creates its heap, so `heap_slots` is a constant:
                             // checked here against the title's own count (shader-visible CBV/SRV/UAV heaps).
-                            if let Some(Kind::DescriptorHeap { kind: 0, count, flags, .. }) = self.objects.get(c.made, e.seq).map(|o| &o.kind) {
-                                if flags & 1 != 0 && *count > self.be.cfg.heap_slots {
-                                    let (count, slots) = (*count, self.be.cfg.heap_slots);
-                                    self.be.fail("descriptor heap larger than the layout (VKB_HEAP_SLOTS)", || format!("{count} slots, layout {slots}"));
-                                }
+                            if let Some(Kind::DescriptorHeap { kind: 0, count, flags, .. }) = self.objects.get(c.made, e.seq).map(|o| &o.kind)
+                                && flags & 1 != 0 && *count > self.be.cfg.heap_slots
+                            {
+                                let (count, slots) = (*count, self.be.cfg.heap_slots);
+                                self.be.fail("descriptor heap larger than the layout (VKB_HEAP_SLOTS)", || format!("{count} slots, layout {slots}"));
                             }
                         }
                         // The table's shader list grew: the backend's view of it too.
                         self.sync_shaders();
-                        if let Create::Pipeline { .. } = &c.create {
-                            if let Some(Kind::Pipeline(p)) = self.objects.get(c.made, e.seq).map(|o| &o.kind) {
-                                let p = p.clone();
-                                let t0 = crate::tick::Tick::now();
-                                self.be.warm_title_created(c.made, &p);
-                                self.be.pf("live: create: warm-up key", t0);
-                            }
+                        if let Create::Pipeline { .. } = &c.create
+                            && let Some(Kind::Pipeline(p)) = self.objects.get(c.made, e.seq).map(|o| &o.kind)
+                        {
+                            let p = p.clone();
+                            let t0 = crate::tick::Tick::now();
+                            self.be.warm_title_created(c.made, &p);
+                            self.be.pf("live: create: warm-up key", t0);
                         }
                         if let Some(o) = self.objects.get(c.made, e.seq) {
                             match &o.kind {
@@ -867,10 +868,10 @@ impl Live {
         if w.address == 0 {
             return true;
         }
-        if let Some(&(v, serial)) = self.label_writes.get(&w.address) {
-            if serial > done && w.holds_for(v) {
-                return true;
-            }
+        if let Some(&(v, serial)) = self.label_writes.get(&w.address)
+            && serial > done && w.holds_for(v)
+        {
+            return true;
         }
         let n = if w.wide { 8 } else { 4 };
         let mut raw = [0u8; 8];
@@ -988,37 +989,11 @@ impl Live {
         self.held.retain(|_, h| !h.is_empty());
     }
 
-    fn resolve(&self, words: [u32; 3]) -> Resolved {
-        self.table.resolve(words)
-    }
-
     /// The object alive now, made known to the backend on first use.
     /// Makes the object alive at `seq` in the backend if it is not yet; whether there is one.
     /// (Called for every object a list call names: no clone unless it is new.)
     fn obj(&mut self, id: u64, seq: u64) -> Option<()> {
-        if id == 0 {
-            return None;
-        }
-        // Made in the backend and not gone since: the common case, one Fx lookup.
-        if self.known.contains(&id) {
-            return Some(());
-        }
-        let o = self.objects.get(id, seq)?;
-        let made_at = o.created;
-        if !self.created.contains(&(id, o.created)) {
-            let o = o.clone();
-            self.created.insert((id, o.created));
-            if let Kind::Resource(r) = &o.kind {
-                if r.desc.is_some_and(|d| !d.is_buffer()) {
-                    self.stats.textures_uploaded += 1;
-                }
-            }
-            self.be.create_object(&o);
-        }
-        if o_latest_alive(&self.objects, id, made_at) {
-            self.known.insert(id);
-        }
-        Some(())
+        ensure_obj(&self.objects, &mut self.known, &mut self.created, &mut self.stats, &mut self.be, id, seq)
     }
 
     /// The target at `handle` from the record the call read (`records`, sent with it; the slot
@@ -1162,10 +1137,10 @@ impl Live {
                             if let GroupBarrier::Texture { resource, .. } | GroupBarrier::Buffer { resource, .. } = *b {
                                 self.obj(resource, seq);
                             }
-                            if let GroupBarrier::Texture { resource, layout, .. } = *b {
-                                if layout[1] == 31 && crate::envc!("VKB_PRESENT_CALL").ok().map(std::ffi::OsStr::new).is_none() {
-                                    self.present_hint = Some(resource);
-                                }
+                            if let GroupBarrier::Texture { resource, layout, .. } = *b
+                                && layout[1] == 31
+                            {
+                                self.present_hint = Some(resource);
                             }
                         }
                     }
@@ -1311,7 +1286,7 @@ fn with_u32s_n(b: &[u8], n: u32, f: impl FnOnce(&[u32])) {
 fn provide(meta: &Mutex<HashMap<u64, ResMeta>>, k: &TexKey) -> Option<(TextureInfo, Option<Vec<u8>>)> {
     let (desc, address) = match k {
         TexKey::Object(id) => {
-            let m = *umem::lockwait::lock(&meta).unwrap().get(id)?;
+            let m = *umem::lockwait::lock(meta).unwrap().get(id)?;
             (m.desc, m.address)
         }
         TexKey::Placed { address, desc } => {
@@ -1370,7 +1345,42 @@ fn provide(meta: &Mutex<HashMap<u64, ResMeta>>, k: &TexKey) -> Option<(TextureIn
 }
 
 
-/// The bottom-of-pipe value writes of a list's calls, last value per address (timestamps aside).
+/// Makes `id` known to `be` at `seq` if not yet present; separated from `Live::obj` so
+/// `slot_reads_inner` can split field borrows while `resolved` borrows `Live::table`.
+fn ensure_obj(
+    objects: &ObjectTable,
+    known: &mut crate::fx::FxSet<u64>,
+    created: &mut crate::fx::FxSet<(u64, u64)>,
+    stats: &mut LiveStats,
+    be: &mut VulkanBackend,
+    id: u64,
+    seq: u64,
+) -> Option<()> {
+    if id == 0 {
+        return None;
+    }
+    // Made in the backend and not gone since: the common case, one Fx lookup.
+    if known.contains(&id) {
+        return Some(());
+    }
+    let o = objects.get(id, seq)?;
+    let made_at = o.created;
+    if !created.contains(&(id, o.created)) {
+        let o = o.clone();
+        created.insert((id, o.created));
+        if let Kind::Resource(r) = &o.kind
+            && r.desc.is_some_and(|d| !d.is_buffer())
+        {
+            stats.textures_uploaded += 1;
+        }
+        be.create_object(&o);
+    }
+    if o_latest_alive(objects, id, made_at) {
+        known.insert(id);
+    }
+    Some(())
+}
+
 /// Whether the latest object of `id` is the one made at `created` and not gone.
 fn o_latest_alive(objects: &ObjectTable, id: u64, created: u64) -> bool {
     objects.latest(id).is_some_and(|o| o.gone.is_none() && o.created == created)

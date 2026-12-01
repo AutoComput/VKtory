@@ -1,4 +1,4 @@
-//! The title's GPU calls as events for vkback live (diagnostics builds only; `crate::vklive`
+//! The title's GPU calls as events for vkback live (Windows builds; `crate::vklive`
 //! hands them to the unix side). The format is vicrec's (`greenfield/vicrec`, `VICREC02`): an
 //! event is its kind (u8), its sequence number (u64: one order across all threads), the length
 //! of its payload (u32) and the payload. Little-endian throughout. A call's payload is the entry
@@ -12,8 +12,7 @@
 //! 40-byte records (MEMORY events) as it read them, between the slots and the call. Slots read
 //! outside a list call (made by index: at creations and when the heaps catch up before a
 //! submission) go right before the next Execute, the latest words of each slot.
-//! (Captures to a file, `VICTORY_RECORD`, and their replay on the D3D12 path went on 2026-11-29;
-//! vk-replay reads the captures made before.)
+//! (Captures to a file, `VICTORY_RECORD`, and their replay tools are gone.)
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -313,6 +312,14 @@ fn dedupe_mode() -> u8 {
     *MODE.get_or_init(|| if std::env::var("VICTORY_VKBACK_DEDUPE").as_deref() == Ok("check") { 2 } else { 1 })
 }
 
+/// Appends one 20-byte slot read (`handle`, three descriptor words) to `out`.
+fn append_slot(out: &mut Vec<u8>, handle: u64, words: [u32; 3]) {
+    out.extend_from_slice(&handle.to_le_bytes());
+    for w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+}
+
 /// A slot read the standalone binding leaves out itself (a repeated table, `draw::State::bind`):
 /// counted with the dedupe's, and in `VICTORY_VKBACK_DEDUPE=check` sent marked for vkback to
 /// verify, as the dedupe's own.
@@ -321,15 +328,10 @@ pub(crate) fn slot_left_out(handle: u64, words: [u32; 3]) {
     if dedupe_mode() != 2 {
         return;
     }
-    let mut payload = [0u8; 20];
-    payload[..8].copy_from_slice(&(handle | DEDUPED).to_le_bytes());
-    for (k, w) in words.iter().enumerate() {
-        payload[8 + 4 * k..12 + 4 * k].copy_from_slice(&w.to_le_bytes());
-    }
     OPEN.with(|o| {
         let mut o = o.borrow_mut();
         if o.depth > 0 {
-            o.slots.extend_from_slice(&payload);
+            append_slot(&mut o.slots, handle | DEDUPED, words);
         }
     });
 }
@@ -374,9 +376,11 @@ pub(crate) fn record_call(entry: Entry, this: *const (), args: &[&dyn Arg]) -> O
         if entry == Entry::Execute {
             // The slots made by index since the last submission, right before it (one unit).
             let loose = take_loose();
-            let mut events: Vec<(u8, &[u8])> = loose.iter().map(|p| (MEMORY, p.as_slice())).collect();
-            events.push((CALL, &payload));
-            write_all(&events);
+            if loose.is_empty() {
+                write(CALL, &payload);
+            } else {
+                write_all(&[(SLOTS, loose.as_slice()), (CALL, &payload)]);
+            }
             return None;
         }
         write(CALL, &payload);
@@ -578,11 +582,6 @@ pub(crate) fn take_noted() -> Vec<u64> {
 /// recorded (`draw::State::bind`, `descriptor` mirrors): with the list call open on this
 /// thread (before the window too), else at once inside the window.
 pub(crate) fn slot(handle: u64, words: [u32; 3]) {
-    let mut payload = [0u8; 20];
-    payload[..8].copy_from_slice(&handle.to_le_bytes());
-    for (k, w) in words.iter().enumerate() {
-        payload[8 + 4 * k..12 + 4 * k].copy_from_slice(&w.to_le_bytes());
-    }
     let held = OPEN.with(|o| {
         let mut o = o.borrow_mut();
         if o.depth == 0 {
@@ -609,13 +608,12 @@ pub(crate) fn slot(handle: u64, words: [u32; 3]) {
             if repeat {
                 DEDUPED_READS.fetch_add(1, Relaxed);
                 if dedupe_mode() == 2 {
-                    payload[..8].copy_from_slice(&(handle | DEDUPED).to_le_bytes());
-                    o.slots.extend_from_slice(&payload);
+                    append_slot(&mut o.slots, handle | DEDUPED, words);
                 }
                 return true;
             }
         }
-        o.slots.extend_from_slice(&payload);
+        append_slot(&mut o.slots, handle, words);
         true
     });
     if held {
@@ -623,19 +621,9 @@ pub(crate) fn slot(handle: u64, words: [u32; 3]) {
     }
     // Slots read outside a list call (made by index: creations, the heaps' resync before a
     // submission) go with the next Execute, the latest words of each.
-    // A thread that gathers its own (`loose_together`) keeps them until its work is done.
     // (Numbered here, so "the latest" is the last read whichever way it got into the list.)
     let entry = (handle, LOOSE_READS.fetch_add(1, Relaxed), words);
-    let gathered = GATHERED.with(|g| match g.borrow_mut().as_mut() {
-        Some(v) => {
-            v.push(entry);
-            true
-        }
-        None => false,
-    });
-    if !gathered {
-        LOOSE.lock().unwrap_or_else(|e| e.into_inner()).push(entry);
-    }
+    LOOSE.lock().unwrap_or_else(|e| e.into_inner()).push(entry);
 }
 
 /// Live: the render target or depth record at `handle` (40 bytes, `descriptor::RtvRecord`) as
@@ -668,71 +656,59 @@ pub(crate) fn target(handle: u64) {
 /// (cpu-perf-1, 2026-11-28; heapsync-loose.patch, landed by prison30 2026-11-29). Appending is a
 /// copy; the order and the latest-wins rule are made once, where the slots are taken.
 static LOOSE: Mutex<Vec<Loose>> = Mutex::new(Vec::new());
-type Loose = (u64, u64, [u32; 3]);
+pub(crate) type Loose = (u64, u64, [u32; 3]);
 /// Loose slot reads so far: each one's number says which of two reads of a slot came last.
 static LOOSE_READS: AtomicU64 = AtomicU64::new(0);
 
-thread_local! {
-    /// This thread's loose slots while it gathers them ([`loose_together`]).
-    static GATHERED: std::cell::RefCell<Option<Vec<Loose>>> = const { std::cell::RefCell::new(None) };
+/// Reserves `count` consecutive sequence numbers for loose slot reads.
+pub(crate) fn reserve_loose_seq(count: u64) -> u64 {
+    LOOSE_READS.fetch_add(count, Relaxed)
 }
 
-/// Runs `f` with the loose slots this thread reads kept in a buffer of its own and appended to
-/// [`LOOSE`] together when `f` is done (also when it panics): one lock for a job's slots, not one
-/// each. Which read of a slot is the latest does not depend on when a buffer lands (each read has
-/// its number). Nested, the outer call's buffer is used.
-pub(crate) fn loose_together<R>(f: impl FnOnce() -> R) -> R {
-    struct Done(bool);
-    impl Drop for Done {
-        fn drop(&mut self) {
-            if !self.0 {
-                return;
-            }
-            if let Some(mine) = GATHERED.with(|g| g.borrow_mut().take())
-                && !mine.is_empty()
-            {
-                LOOSE.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&mine);
-            }
-        }
+/// Appends batches of loose slots under a single `LOOSE` lock.
+pub(crate) fn extend_loose(batches: &[Vec<Loose>]) {
+    let total: usize = batches.iter().map(Vec::len).sum();
+    if total == 0 {
+        return;
     }
-    let began = GATHERED.with(|g| {
-        let mut g = g.borrow_mut();
-        g.is_none() && {
-            *g = Some(Vec::new());
-            true
-        }
-    });
-    let _done = Done(began);
-    f()
+    let mut loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    loose.reserve(total);
+    for b in batches {
+        loose.extend_from_slice(b);
+    }
 }
 
-/// The loose slots in the order they are sent: by handle, the latest words of each.
-fn latest_by_handle(mut slots: Vec<Loose>) -> Vec<(u64, [u32; 3])> {
+/// The loose slots packed in handle order as a `SLOTS` payload, keeping the latest words of each.
+fn pack_loose(mut slots: Vec<Loose>) -> Vec<u8> {
+    if slots.is_empty() {
+        return Vec::new();
+    }
+    if slots.windows(2).all(|w| w[0].0 < w[1].0) {
+        let mut out = Vec::with_capacity(slots.len() * 20);
+        for (handle, _, words) in slots {
+            append_slot(&mut out, handle, words);
+        }
+        return out;
+    }
     slots.sort_unstable_by_key(|s| (s.0, s.1));
-    let mut kept: Vec<(u64, [u32; 3])> = Vec::with_capacity(slots.len());
-    for (handle, _, words) in slots {
-        match kept.last_mut() {
-            Some(last) if last.0 == handle => last.1 = words,
-            _ => kept.push((handle, words)),
+    let mut out = Vec::with_capacity(slots.len() * 20);
+    let mut cur = (slots[0].0, slots[0].2);
+    for (handle, _, words) in slots.into_iter().skip(1) {
+        if handle == cur.0 {
+            cur.1 = words;
+        } else {
+            append_slot(&mut out, cur.0, cur.1);
+            cur = (handle, words);
         }
     }
-    kept
+    append_slot(&mut out, cur.0, cur.1);
+    out
 }
 
-/// Live: the slots of [`LOOSE`] as MEMORY payloads (taken).
-fn take_loose() -> Vec<[u8; 20]> {
+/// Live: the slots of [`LOOSE`] as a packed `SLOTS` payload (taken).
+fn take_loose() -> Vec<u8> {
     let taken = std::mem::take(&mut *LOOSE.lock().unwrap_or_else(|e| e.into_inner()));
-    latest_by_handle(taken)
-        .into_iter()
-        .map(|(handle, words)| {
-            let mut payload = [0u8; 20];
-            payload[..8].copy_from_slice(&handle.to_le_bytes());
-            for (k, w) in words.iter().enumerate() {
-                payload[8 + 4 * k..12 + 4 * k].copy_from_slice(&w.to_le_bytes());
-            }
-            payload
-        })
-        .collect()
+    pack_loose(taken)
 }
 
 
@@ -744,7 +720,18 @@ fn take_loose() -> Vec<[u8; 20]> {
 
 #[cfg(test)]
 mod loose_tests {
-    use super::latest_by_handle;
+    use super::pack_loose;
+
+    fn decode(bytes: &[u8]) -> Vec<(u64, [u32; 3])> {
+        bytes
+            .chunks_exact(20)
+            .map(|c| {
+                let h = u64::from_le_bytes(c[..8].try_into().unwrap());
+                let w = |i: usize| u32::from_le_bytes(c[8 + 4 * i..12 + 4 * i].try_into().unwrap());
+                (h, [w(0), w(1), w(2)])
+            })
+            .collect()
+    }
 
     /// The loose slots go out by handle, each with the words of its last read, whatever order the
     /// jobs' buffers landed in.
@@ -755,7 +742,11 @@ mod loose_tests {
         let c = [3, 0, 0];
         // Read 7 of slot 0x20 came after read 3, but its buffer landed first.
         let landed = vec![(0x20, 7, b), (0x40, 5, c), (0x20, 3, a), (0x10, 9, a)];
-        assert_eq!(latest_by_handle(landed), vec![(0x10, a), (0x20, b), (0x40, c)]);
-        assert_eq!(latest_by_handle(vec![]), vec![]);
+        let packed = pack_loose(landed);
+        assert_eq!(decode(&packed), vec![(0x10, a), (0x20, b), (0x40, c)]);
+        // Strictly-increasing handle fast path matches sorted output byte-for-byte.
+        let fast = pack_loose(vec![(0x10, 1, a), (0x20, 2, b), (0x40, 3, c)]);
+        assert_eq!(fast, packed);
+        assert!(pack_loose(vec![]).is_empty());
     }
 }

@@ -38,13 +38,11 @@ pub(crate) struct GraphicsState {
 }
 
 /// A plain `#[repr(C)]` value's bytes (the recorder's pipeline events).
-#[cfg(feature = "diagnostics")]
 fn put_pod<T: Copy>(out: &mut Vec<u8>, value: &T) {
     // SAFETY: a plain value's own bytes.
     out.extend_from_slice(unsafe { std::slice::from_raw_parts(std::ptr::from_ref(value).cast::<u8>(), size_of::<T>()) });
 }
 
-#[cfg(feature = "diagnostics")]
 impl GraphicsState {
     /// The state as bytes (`crate::record`'s CreatePipeline, read by vkback's
     /// `frame::gfx`): input element names as text, `depth_bounds` as a u32, then the title's own
@@ -289,6 +287,8 @@ impl GraphicsState {
 }
 
 /// One input element: vertex buffer slot, byte offset, format.
+// D3D12-path state the vkback route does not read; goes with TASKS.md "Slim victory-gpu".
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Input {
     pub(crate) slot: u32,
@@ -330,6 +330,8 @@ pub(crate) struct HostPipeline {
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
     /// Its shaders, for reports.
+    // D3D12-path state the vkback route does not read; goes with TASKS.md "Slim victory-gpu".
+    #[allow(dead_code)]
     pub(crate) name: String,
 }
 

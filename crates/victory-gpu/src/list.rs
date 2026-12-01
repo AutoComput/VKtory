@@ -20,7 +20,7 @@ use crate::resource::PAGEABLE_IIDS;
 mod uploads;
 use uploads::Upload;
 pub(crate) use uploads::allocate_upload;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) use uploads::uploads_run_by;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
@@ -156,7 +156,7 @@ pub(crate) extern "system" fn create_allocator(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     let _creation = crate::record::creation!(crate::record::Entry::CreateAllocator, _this, out, kind, crate::record::Bytes::of(iid, 1));
     let allocator = Box::new(Allocator {
         object: Object::new(&ALLOCATOR_FUNCTIONS),
@@ -174,7 +174,7 @@ pub(crate) extern "system" fn create_list(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     let _creation = crate::record::creation!(crate::record::Entry::CreateList, _this, out, _nodes, kind, allocator, pipeline, crate::record::Bytes::of(iid, 1));
     new_list(kind, allocator, pipeline, iid, out)
 }
@@ -196,7 +196,7 @@ pub(crate) extern "system" fn create_list_x(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     let _creation = crate::record::creation!(crate::record::Entry::CreateListX, _this, out, crate::record::Bytes::of(desc, 1), allocator, pipeline, crate::record::Bytes::of(iid, 1));
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
@@ -264,13 +264,13 @@ extern "system" fn list_type(this: This) -> u32 {
     unsafe { (*this.cast::<List>()).kind }
 }
 pub(crate) extern "system" fn close(this: This) -> HRESULT {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::ListClose, this);
     let _ = this;
     S_OK
 }
 pub(crate) extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::ListReset, this, allocator, pipeline);
     if allocator.is_null() {
         return E_INVALIDARG;
@@ -298,7 +298,7 @@ pub(crate) struct Barrier {
 
 /// Returns the console's barrier "actions" (none).
 pub(crate) extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::Barrier, this, count, crate::record::Bytes::of(barriers, count as usize));
     if count > 0 && !barriers.is_null() {
         changed(this);
@@ -315,21 +315,21 @@ pub(crate) extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::CopyBufferRegion, this, dst, dst_offset, src, src_offset, len);
     let _ = (dst, dst_offset, src, src_offset, len);
     changed(this);
 }
 
 pub(crate) extern "system" fn copy_resource(this: This, dst: This, src: This) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::CopyResource, this, dst, src);
     let _ = (dst, src);
     changed(this);
 }
 
 pub(crate) extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::CopyResourceX, this, dst, src, _flags);
     copy_resource(this, dst, src);
 }
@@ -354,7 +354,7 @@ pub(crate) extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::CopyTextureRegion, this, crate::record::Bytes::of(dst, 1), x, y, z, crate::record::Bytes::of(src, 1), crate::record::Bytes::of(source_box, 1));
     let _ = (dst, x, y, z, src, source_box);
     changed(this);
@@ -371,7 +371,7 @@ pub(crate) extern "system" fn copy_texture_region_x(
     source_box: *const [u32; 6],
     _flags: u32,
 ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::CopyTextureRegionX, this, crate::record::Bytes::of(dst, 1), x, y, z, crate::record::Bytes::of(src, 1), crate::record::Bytes::of(source_box, 1), _flags);
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
@@ -384,7 +384,7 @@ pub(crate) extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::Resolve, this, dst, dst_sub, src, src_sub, format);
     let _ = (dst, dst_sub, src, src_sub, format);
     changed(this);
@@ -405,9 +405,9 @@ pub(crate) extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::ClearRtv, this, handle, crate::record::Bytes::of(color, 1), count, crate::record::Bytes::of(rects, count as usize));
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::target(handle);
     let _ = (handle, color, count, rects);
     changed(this);
@@ -422,16 +422,16 @@ pub(crate) extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::ClearDsv, this, handle, flags, depth, stencil, count, crate::record::Bytes::of(rects, count as usize));
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::target(handle);
     let _ = (handle, flags, depth, stencil, count, rects);
     changed(this);
 }
 
 pub(crate) extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::CopyMemory, this, dst, src, len, _flags);
     let _ = (dst, src, len);
     changed(this);
@@ -445,7 +445,7 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 /// `DispatchX(x, y, z, flags)`: a dispatch with console flags (the counts may be threads, not
 /// groups: the ray-tracing structure builder dispatches this way; vkback reads the flags).
 pub(crate) extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::DispatchX, this, x, y, z, flags);
     count_dispatch();
     let _ = (x, y, z, flags);
@@ -455,7 +455,7 @@ pub(crate) extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, fla
 
 /// `BeginQuery`/`EndQuery(heap, type, index)` (vkback answers queries).
 pub(crate) extern "system" fn query_mark(_this: This, _heap: This, _kind: u32, _index: u32) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::QueryMark, _this, _heap, _kind, _index);
 }
 
@@ -470,7 +470,7 @@ pub(crate) extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::ResolveQueries, this, _heap, kind, _first, count, buffer, offset);
     let _ = (this, kind, count, buffer, offset);
 }
@@ -488,7 +488,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 const _: () = assert!(object::slots(&ALLOCATOR_FUNCTIONS) >= object::console_slots::ALLOCATOR);
 
 pub(crate) extern "system" fn set_pipeline(this: This, pipeline: This) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::SetPipeline, this, pipeline);
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
@@ -500,7 +500,7 @@ pub(crate) extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or bottom of the pipe
 /// `(flags, control, address, size)` (vkback orders the work).
 pub(crate) extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::Sync, this, flags, control, address, size);
     let _ = (flags, control, address, size);
     changed(this);
@@ -509,7 +509,7 @@ pub(crate) extern "system" fn sync(this: This, flags: u32, control: u32, address
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
 pub(crate) extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::ListResetX, this, allocator, pipeline, _flags);
     reset(this, allocator, pipeline)
 }
@@ -579,7 +579,7 @@ pub(crate) mod state {
     }
 
     pub(crate) extern "system" fn topology(this: This, topology: u32) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::Topology, this, topology);
         with_state(this, |s| s.set_topology(topology));
     }
@@ -588,43 +588,43 @@ pub(crate) mod state {
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::Viewports, this, count, crate::record::Bytes::of(viewports, count as usize));
 
     }
     pub(crate) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::Scissors, this, count, crate::record::Bytes::of(rects, count as usize));
     }
     pub(crate) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::BlendFactor, this, crate::record::Bytes::of(factor, 1));
     }
     pub(crate) extern "system" fn stencil_ref(this: This, reference: u32) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::StencilRef, this, reference);
     }
     pub(crate) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(windows)]
         crate::record::call!(crate::record::Entry::DepthBounds, this, min, max);
     }
     pub(crate) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::Heaps, this, count, crate::record::Bytes::of(heaps, count as usize));
         with_state(this, |s| s.set_heaps(items(heaps, count)));
     }
     pub(crate) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::ComputeTable, this, slot, handle);
         with_state(this, |s| s.set_table(true, slot, handle));
     }
     pub(crate) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::GraphicsTable, this, slot, handle);
         with_state(this, |s| s.set_table(false, slot, handle));
     }
     pub(crate) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::ComputeConstant, this, slot, value, offset);
         with_state(this, |s| s.set_constants(true, slot, &[value], offset));
     }
@@ -634,7 +634,7 @@ pub(crate) mod state {
         value: u32,
         offset: u32,
     ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::GraphicsConstant, this, slot, value, offset);
         with_state(this, |s| s.set_constants(false, slot, &[value], offset));
     }
@@ -645,7 +645,7 @@ pub(crate) mod state {
         values: *const u32,
         offset: u32,
     ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::ComputeConstants, this, slot, count, crate::record::Bytes::of(values, count as usize), offset);
         with_state(this, |s| s.set_constants(true, slot, items(values, count), offset));
     }
@@ -656,23 +656,23 @@ pub(crate) mod state {
         values: *const u32,
         offset: u32,
     ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::GraphicsConstants, this, slot, count, crate::record::Bytes::of(values, count as usize), offset);
         with_state(this, |s| s.set_constants(false, slot, items(values, count), offset));
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(crate) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(windows)]
         crate::record::call!(crate::record::Entry::ComputeView, this, slot, address);
         with_state(this, |s| s.set_view(true, slot, address));
     }
     pub(crate) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(windows)]
         crate::record::call!(crate::record::Entry::GraphicsView, this, slot, address);
         with_state(this, |s| s.set_view(false, slot, address));
     }
     pub(crate) extern "system" fn index_buffer(this: This, view: *const IndexView) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::IndexBuffer, this, crate::record::Bytes::of(view, 1));
     }
     pub(crate) extern "system" fn vertex_buffers(
@@ -681,7 +681,7 @@ pub(crate) mod state {
         count: u32,
         views: *const VertexView,
     ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::VertexBuffers, this, start, count, crate::record::Bytes::of(views, count as usize));
     }
     /// `(count, handles, one range, depth)`: with one range, the handles
@@ -693,7 +693,7 @@ pub(crate) mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::Targets, this, count, crate::record::Bytes::of(handles, if one_range != 0 { usize::from(count > 0) } else { count as usize }), one_range, crate::record::Bytes::of(depth, 1));
         // (On the stack: a list has eight targets at most, and a call more
         // than that is cut there as the host would refuse it.)
@@ -711,7 +711,7 @@ pub(crate) mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(windows)]
         for &h in handles.iter().chain([depth].iter()) {
             crate::record::target(h);
         }
@@ -723,14 +723,14 @@ pub(crate) mod state {
         first: u32,
         first_instance: u32,
     ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::Draw, this, vertices, instances, first, first_instance);
         super::count_draw();
         let _ = (vertices, instances, first, first_instance);
         with_state(this, |s| s.draw());
     }
     pub(crate) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::Dispatch, this, x, y, z);
         super::count_dispatch();
         let _ = (x, y, z);
@@ -739,7 +739,7 @@ pub(crate) mod state {
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(crate) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::DispatchMesh, this, x, y, z);
         super::count_draw();
         if y * z != 1 {
@@ -758,7 +758,7 @@ pub(crate) mod state {
         indirect: u64,
         _payload: u64,
     ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::DispatchMeshX, this, x, _flags, indirect, _payload);
         super::count_draw();
         if indirect != 0 {
@@ -776,7 +776,7 @@ pub(crate) mod state {
         base: i32,
         first_instance: u32,
     ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::DrawIndexed, this, indices, instances, first, base, first_instance);
         super::count_draw();
         let _ = (indices, instances, first, base, first_instance);
@@ -839,7 +839,7 @@ pub(crate) extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::ExecuteIndirect, this, signature, max, arguments, offset, count, count_offset);
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
@@ -897,12 +897,12 @@ pub(crate) fn take_counts() -> (u64, u64) {
 /// GPU waits for a memory value: the list's commands after it run when the 32 or 64 bits at
 /// `address` compare as asked with `reference` (vkback waits).
 pub(crate) extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::WaitValue, this, address, comparison, reference);
     let _ = (this, address, comparison, reference);
 }
 pub(crate) extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::WaitValue64, this, address, comparison, reference);
     let _ = (this, address, comparison, reference);
 }
@@ -910,7 +910,7 @@ pub(crate) extern "system" fn wait_value64(this: This, address: u64, comparison:
 /// The enhanced barriers `(group count, groups)`: buffer, texture and global barriers with
 /// layouts instead of states (recorded with their groups; vkback orders the work).
 pub(crate) extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     if crate::record::taking() {
         crate::record::barrier_groups(this as *const (), count, _groups);
     }
@@ -923,12 +923,12 @@ pub(crate) extern "system" fn barrier_groups(this: This, count: u32, _groups: *c
 /// writes them when the list has run, as the GPU would. Flag 1 writes the GPU timestamp instead
 /// (64-bit form), flag 2 the system timestamp.
 pub(crate) extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::Write32, this, address, value, _flush, _flags);
     let _ = (this, address, value);
 }
 pub(crate) extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::call!(crate::record::Entry::Write64, this, address, value, _flush, flags);
     let _ = (this, address, value, flags);
 }

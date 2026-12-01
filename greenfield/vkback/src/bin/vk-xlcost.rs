@@ -74,7 +74,7 @@ struct Asm {
 fn count_asm(text: &str) -> Asm {
     let mut a = Asm::default();
     for l in text.lines() {
-        let op = l.trim_start().split_whitespace().next().unwrap_or("");
+        let op = l.split_whitespace().next().unwrap_or("");
         match op {
             o if o.starts_with("s_and_not1_wrexec") || o.starts_with("s_andn2_wrexec") => a.waterfalls += 1,
             o if o.starts_with("buffer_load") => a.buffer_loads += 1,
@@ -196,7 +196,7 @@ fn one(d: &Dev, sets: [vk::DescriptorSetLayout; 2], a: &Args, hash: &str, tmp: &
 fn main() -> Result<(), String> {
     let a = args()?;
     let d = Dev::new()?;
-    let layout = vkback::layout::make(&d, vkback::layout::heap_slots()?)?;
+    let layout = vkback::layout::make(&d, vkback::layout::HEAP_SLOTS)?;
     let mut hashes: Vec<String> = std::fs::read_dir(a.dir.join("CS"))
         .map_err(|e| format!("{}: {e}", a.dir.display()))?
         .filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".dxil").map(str::to_owned))
@@ -224,7 +224,7 @@ fn main() -> Result<(), String> {
                         format!("error\t\t\t\t\t\t\t\t{}", e.replace(['\t', '\n'], " "))
                     });
                     let _ = writeln!(out.lock().unwrap(), "{h}\t{row}");
-                    if (i + 1) % 250 == 0 {
+                    if (i + 1).is_multiple_of(250) {
                         eprintln!("vk-xlcost: {}/{}", i + 1, hashes.len());
                     }
                 }

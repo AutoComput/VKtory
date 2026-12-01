@@ -24,12 +24,12 @@ impl<'a> Collector<'a> {
     }
 
     fn resource(&mut self, id: u64) {
-        if let Some(o) = self.scan.objects.get(id, self.seq).or_else(|| self.scan.objects.latest(id)) {
-            if let Kind::Resource(r) = &o.kind {
-                let a = r.address.or_else(|| r.heap.and_then(|(h, off)| self.scan.objects.latest(h).and_then(|ho| ho.addresses.first().map(|b| b + off))));
-                if let (Some(a), true) = (a.filter(|a| *a >= 1 << 20), r.desc.is_none_or(|d| d.is_buffer())) {
-                    self.ranges.push((a, r.size));
-                }
+        if let Some(o) = self.scan.objects.get(id, self.seq).or_else(|| self.scan.objects.latest(id))
+            && let Kind::Resource(r) = &o.kind
+        {
+            let a = r.address.or_else(|| r.heap.and_then(|(h, off)| self.scan.objects.latest(h).and_then(|ho| ho.addresses.first().map(|b| b + off))));
+            if let (Some(a), true) = (a.filter(|a| *a >= 1 << 20), r.desc.is_none_or(|d| d.is_buffer())) {
+                self.ranges.push((a, r.size));
             }
         }
     }
@@ -46,7 +46,7 @@ impl<'a> Collector<'a> {
             }
             _ => {
                 self.unsized_addresses += 1;
-                self.ranges.push((a, len.max(std::env::var("VKB_WINDOW").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 20))));
+                self.ranges.push((a, len.max(1 << 20)));
             }
         }
     }
@@ -82,10 +82,10 @@ impl Backend for Collector<'_> {
             }
             _ => {}
         }
-        if let View::Unordered { counter, .. } = view {
-            if *counter != 0 {
-                self.resource(*counter);
-            }
+        if let View::Unordered { counter, .. } = view
+            && *counter != 0
+        {
+            self.resource(*counter);
         }
     }
     fn set_root_view(&mut self, _s: Stage, _slot: u32, a: u64) {

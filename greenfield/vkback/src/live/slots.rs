@@ -83,9 +83,13 @@ impl Live {
                 }
                 continue;
             }
-            // The words this slot last resolved to a view with: nothing to resolve or write again,
-            // only the read to note (precise sync's epoch read set).
-            if self.trace.is_none() && self.slot_cache.holds(r.addr, r.words) {
+            let slot = self.slot_cache.slot_mut(r.addr);
+            // The words this slot last resolved to a view (or NotAView) with: nothing to resolve
+            // or write again, only the read to note (precise sync's epoch read set).
+            if self.trace.is_none()
+                && let Some(cached) = slot.as_ref()
+                && **cached == r.words
+            {
                 self.ev_counts[6] += 1;
                 self.be.slot_read_at(r.addr);
                 continue;
@@ -104,30 +108,51 @@ impl Live {
                     self.be.note("slot of a superseded placed texture read by a list with its old words (written again)", || format!("{:#x}", r.addr));
                 }
             }
-            let sv = SlotView { addr: r.addr, words: r.words, resolved: self.resolve(r.words) };
+            let resolved = self.table.resolve_ref(r.words);
             if let Some(t) = self.trace.as_mut() {
                 use std::io::Write;
-                let mut line = format!("    slot {:#x} {:x?} -> {:?}", r.addr, r.words, sv.resolved);
+                let mut line = format!("    slot {:#x} {:x?} -> {:?}", r.addr, r.words, resolved);
                 line.truncate(400);
                 let _ = writeln!(t, "{line}");
             }
-            self.be.slot_read(&sv);
-            if self.trace.is_some() && self.slot_cache.holds(r.addr, r.words) {
+            self.be.slot_read_at(r.addr);
+            if self.trace.is_some()
+                && let Some(cached) = slot.as_ref()
+                && **cached == r.words
+            {
                 continue;
             }
-            // Only resolved slots are cached: a slot that did not resolve is tried again.
-            if let Resolved::View(v) = &sv.resolved {
-                self.slot_cache.insert(r.addr, r.words);
-                for res in v.resources() {
-                    if res != 0 {
-                        self.obj(res, seq);
+            // Cached: slots that resolved, and slots whose words are no view at all (`NotAView`: the tag alone
+            // says so, whatever the view table holds, and the write is the same null each time; ~11.5k index slots a
+            // present were resolved and nulled again, prison30.md). A slot whose answer depends on the table (stale
+            // generation, past the table, bad shape) is tried again. The backend's own writes to a slot uncache it
+            // (`forget_slots`), as for views.
+            let cache_words = match resolved {
+                ResolvedRef::View(v) => {
+                    for res in v.resources() {
+                        if res != 0 && !self.known.contains(&res) {
+                            ensure_obj(&self.objects, &mut self.known, &mut self.created, &mut self.stats, &mut self.be, res, seq);
+                        }
                     }
+                    true
                 }
-            } else {
-                (self.ev_counts[7], self.ev_counts[8]) = (self.ev_counts[7] + 1, self.ev_counts[8] + u64::from(self.be.index_slots));
-                self.slot_cache.remove(r.addr);
+                ResolvedRef::NotAView(_) => {
+                    (self.ev_counts[7], self.ev_counts[8]) = (self.ev_counts[7] + 1, self.ev_counts[8] + u64::from(self.be.index_slots));
+                    true
+                }
+                _ => {
+                    (self.ev_counts[7], self.ev_counts[8]) = (self.ev_counts[7] + 1, self.ev_counts[8] + u64::from(self.be.index_slots));
+                    false
+                }
+            };
+            match (slot, cache_words) {
+                (Some(c), true) => *c = r.words,
+                // `remove`, not a zero store: an odd address's entry goes (zeros would read as a hit).
+                (Some(_), false) => self.slot_cache.remove(r.addr),
+                (None, true) => self.slot_cache.insert(r.addr, r.words),
+                (None, false) => {}
             }
-            self.be.write_slot_uncounted(&sv);
+            self.be.write_slot_uncounted(r.addr, r.words, resolved);
             written += 1;
             self.forget_slots();
         }

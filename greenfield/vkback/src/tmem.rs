@@ -4,9 +4,33 @@
 use frame::scan::Scan;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use umem::{Block, Kind, Memory};
+use umem::{Block, Memory};
 
 const PAGE: u64 = 64 << 10;
+
+/// Fills `buf` from `f` at `offset` (a positioned read; the file cursor is not shared state).
+#[cfg(unix)]
+fn read_exact_at(f: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(f, buf, offset)
+}
+
+/// Fills `buf` from `f` at `offset` (a positioned read; the file cursor is not shared state).
+#[cfg(windows)]
+fn read_exact_at(f: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    while !buf.is_empty() {
+        match std::os::windows::fs::FileExt::seek_read(f, buf, offset) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
 
 pub struct TitleMemory {
     pub m: Arc<Memory>,
@@ -45,44 +69,6 @@ impl TitleMemory {
         }
     }
 
-    /// Commits and fills `ranges` (merged, 64 KiB aligned) as of `upto_seq`; returns bytes committed.
-    pub fn restore(&mut self, scan: &Scan, ranges: &[(u64, u64)], upto_seq: u64, batch: u64) -> Result<u64, String> {
-        let todo: Vec<(u64, u64)> = merge(ranges).into_iter().filter(|&(s, e)| !self.is_committed(s, e - s)).collect();
-        let mut total = 0;
-        let mut i = 0;
-        while i < todo.len() {
-            let mut group = vec![];
-            let mut bytes = 0;
-            while i < todo.len() && (bytes == 0 || bytes + (todo[i].1 - todo[i].0) <= batch) {
-                bytes += todo[i].1 - todo[i].0;
-                group.push(todo[i]);
-                i += 1;
-            }
-            let g: Vec<(u64, u64)> = group.iter().map(|&(s, e)| (s, e - s)).collect();
-            let sparse = frame::memrestore::restore_ranges(scan, &g, upto_seq).map_err(|e| e.to_string())?;
-            for &(s, e) in &group {
-                let kind = match std::env::var("VKB_TITLE_KIND").as_deref() { Ok("gttwc") => Kind::GttWriteCombined, Ok("gttc") => Kind::GttCached, _ => Kind::Vram };
-                let b = self.m.commit(kind, s as usize, e - s).map_err(|er| format!("commit {s:#x}+{:#x}: {er:?}", e - s))?;
-                // Vram is write-combined: write forward in 1 MiB chunks.
-                let mut buf = vec![0u8; 1 << 20];
-                let mut a = s;
-                while a < e {
-                    let n = ((e - a) as usize).min(buf.len());
-                    if !sparse.read(a, &mut buf[..n]) {
-                        buf[..n].fill(0);
-                        // pages not held read as zero
-                    }
-                    unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), a as *mut u8, n) };
-                    a += n as u64;
-                }
-                self.blocks.push(b);
-                self.committed.insert(s, e);
-                total += e - s;
-            }
-        }
-        Ok(total)
-    }
-
     /// Collects the CPU writes of (from_seq, to_seq] that hit committed memory.
     pub fn collect_writes(&mut self, scan: &Scan, from_seq: u64, to_seq: u64) -> Result<(u64, usize), String> {
         use vicrec::event::{Parsed, Reader};
@@ -118,7 +104,7 @@ impl TitleMemory {
                 Parsed::Same { addr, len, offset, .. } => {
                     if let Some(f) = &same {
                         buf.resize(len as usize, 0);
-                        if vicrec::restore::read_exact_at(f, &mut buf, offset).is_ok() {
+                        if read_exact_at(f, &mut buf, offset).is_ok() {
                             clip(addr, &buf, e.seq, &mut out, &mut bytes);
                         }
                     }
@@ -166,7 +152,7 @@ impl TitleMemory {
     /// read 0 past the first 64 KiB (vk36: 3.58M views cut, the culling's instance table among them).
     pub fn locate_span(&self, addr: u64, len: u64) -> Option<umem::GpuLocation> {
         // Every caller sets up a read (or write) of these bytes for the work being recorded (map-order counter).
-        crate::maporder::check(addr, len);
+        crate::maporder::check(addr, len, crate::maporder::SPAN);
         self.m.locate_span(addr as usize, len)
     }
 

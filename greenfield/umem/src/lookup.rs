@@ -106,13 +106,19 @@ fn pieces(mut s: u64, e: u64) -> Vec<(u64, u32)> {
         let mut l = 3;
         loop {
             let size = 1u64 << shift(l);
-            if s % size == 0 && s + size <= e { break; }
+            if s.is_multiple_of(size) && s + size <= e { break; }
             l -= 1; // level 0 always fits for 4 KiB aligned input
         }
         v.push((s, l));
         s += 1u64 << shift(l);
     }
     v
+}
+
+impl Default for Lookup {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Lookup {
@@ -141,11 +147,18 @@ impl Lookup {
         unsafe { &*seg.add(i as usize % SEG_RECORDS) }
     }
 
+    /// # Safety
+    ///
+    /// The caller must have carved `[addr, addr + PAGE)` out of this table first and keep `w.nodes`
+    /// alive until they are installed by `commit`: the internal nodes this walk stores point into
+    /// that vector. `self.root` and the nodes reached from it belong to this table.
     unsafe fn set_slot(&self, w: &mut Writer, addr: u64, level: u32, value: u64) {
         let mut node = self.root;
         let mut l = 3;
         while l > level {
-            let slot = &(*node)[idx(addr, l)];
+            // SAFETY: `node` is this table's root or a node stored by an earlier iteration, and its
+            // slot is dereferenced only while `w` keeps the node storage alive.
+            let slot = unsafe { &(*node)[idx(addr, l)] };
             let v = slot.load(Relaxed);
             if v != 0 && v & 1 == 0 {
                 node = v as *mut Node;
@@ -159,13 +172,15 @@ impl Lookup {
             }
             l -= 1;
         }
-        (*node)[idx(addr, level)].store(value, Release);
+        // SAFETY: `node` is the table-owned leaf reached by the walk above, alive in `w.nodes` or
+        // already installed in a segment.
+        unsafe { (*node)[idx(addr, level)].store(value, Release) };
     }
 
     /// Enter a mapping. Returns the record index. The range must not overlap
     /// an entry that is still present (carve first).
     pub fn insert(&self, d: RecordData) -> Result<u32, &'static str> {
-        if d.start % PAGE != 0 || d.len % PAGE != 0 || d.len == 0 { return Err("unaligned"); }
+        if !d.start.is_multiple_of(PAGE) || !d.len.is_multiple_of(PAGE) || d.len == 0 { return Err("unaligned"); }
         if d.start + d.len > ADDR_LIMIT { return Err("address too high"); }
         let mut w = crate::lockwait::lock(&self.writer).unwrap();
         let i = match w.free.pop() {
@@ -299,7 +314,7 @@ mod tests {
     fn insert_get_remove_boundaries() {
         let l = Lookup::new();
         let s = 0x7f00_0020_1000u64; // unaligned to 2 MiB on purpose
-        let len = 0x1234_000u64;
+        let len = 0x0123_4000_u64;
         let i = l.insert(rd(s, len, 64)).unwrap();
         assert!(l.get(s - 1).is_none());
         assert_eq!(l.get(s).unwrap().start, s);

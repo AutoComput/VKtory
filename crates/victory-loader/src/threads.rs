@@ -77,6 +77,16 @@ static EXITING: AtomicBool = AtomicBool::new(false);
 /// Run at process exit before the other threads are ended ([`before_threads_end`]).
 static BEFORE_END: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
+/// Run by [`end_process`] before `TerminateProcess`: the last-resort gate close, which may not use
+/// the heap or a lock. Set once; reading it in `end_process` is a lock-free atomic load.
+static BEFORE_END_PROCESS: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// `f` runs in the loader's `end_process`, after the detach deadline, before the process is ended.
+/// It must not take locks or the heap (a thread that ended can hold both). Set once.
+pub fn before_end_process(f: fn()) {
+    let _ = BEFORE_END_PROCESS.set(f);
+}
+
 /// `f` runs at process exit (the CRT's `exit`) before the other threads are ended: victory-hle
 /// closes the gate to the unix library there (`victory_gpu::unixgate`), so no thread is ended
 /// inside it. Set once; later calls are ignored.
@@ -157,6 +167,11 @@ extern "C" fn detach_all() {
 /// Ends this process when the title images do not detach in time. It does
 /// not use the heap or any lock: a thread that ended can hold them.
 fn end_process() {
+    // Close the gate to the unix library before Wine ends threads that might be inside it. This is
+    // the last-resort path: the hook must not take the heap or a lock.
+    if let Some(f) = BEFORE_END_PROCESS.get() {
+        f();
+    }
     // SAFETY: ends this process, which is exiting anyway.
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(

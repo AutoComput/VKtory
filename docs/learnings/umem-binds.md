@@ -2,6 +2,10 @@
 
 ## Current state
 
+- A bind submission error can leave the CPU and GPU with different mappings even if the device
+  is still usable. The renderer's device-loss path relies on timeline waits returning a device
+  error, so an out-of-memory bind cannot safely go through that path. The bind failure is
+  reported in the run's `log.txt` with the original Vulkan result and the last accepted batch.
 - Branch greenfield/umem-binds (worktree VIctory-gf-binds), off int-next; commit 25e957df plus merges of
   int-next 2ed76efe, 5e97bb91 and a62748af (tip cf7598af). Not in int-next yet.
 - What it fixes: umem bound and unbound title pages on its own sparse queue and waited on the CPU; nothing

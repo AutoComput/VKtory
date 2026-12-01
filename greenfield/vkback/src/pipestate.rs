@@ -221,6 +221,7 @@ impl ListState {
     ///
     /// # Safety
     /// `cb` is recording, inside the draw's rendering pass, with its graphics pipeline bound.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn record(&mut self, dev: &crate::tape::Tape, cb: vk::CommandBuffer, g: Option<&GraphicsState>, topo: vk::PrimitiveTopology, mesh: bool, vp: &[vk::Viewport], sc: &[vk::Rect2D], counts: &mut Counts) {
         let set = &mut self.set;
         set.start(cb);

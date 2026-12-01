@@ -38,8 +38,9 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
     fn page(&mut self, page: u64, make: bool) -> Option<&mut [T; PER_PAGE]> {
         let slot = (page as usize) & (RECENT - 1);
         let (p, ptr) = self.recent[slot];
-        if p == page && !ptr.is_null() {
-            // SAFETY: boxes in `pages` are never removed or moved while `Paged` lives.
+        if p == page {
+            // SAFETY: `u64::MAX` sentinel entries never match `addr / PAGE` (`<= u64::MAX >> 12`),
+            // and boxes in `pages` are never removed or moved while `Paged` lives.
             return Some(unsafe { &mut *ptr });
         }
         let b = if make { self.pages.entry(page).or_insert_with(|| Box::new([T::default(); PER_PAGE])) } else { self.pages.get_mut(&page)? };
@@ -49,11 +50,22 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
         Some(unsafe { &mut *ptr })
     }
 
+    /// Mutable reference to an already-allocated entry for `addr` (`None` when the page or odd
+    /// entry does not exist yet). Lets a caller check a hit and update on a miss in one lookup.
+    #[inline]
+    pub fn slot_mut(&mut self, addr: u64) -> Option<&mut T> {
+        if !addr.is_multiple_of(STEP) {
+            return self.odd.get_mut(&addr);
+        }
+        let i = ((addr % PAGE) / STEP) as usize;
+        self.page(addr / PAGE, false).map(|p| &mut p[i])
+    }
+
     /// Whether `words` are what the slot at `addr` holds in the cache. (Words of all zeros are
-    /// never cached: a view's first word is its tag.)
+    /// the default: an empty slot is no view, nulled at its first read, so a hit is right.)
     #[inline]
     pub fn holds(&mut self, addr: u64, words: T) -> bool {
-        if addr % STEP != 0 {
+        if !addr.is_multiple_of(STEP) {
             return self.odd.get(&addr) == Some(&words);
         }
         let i = ((addr % PAGE) / STEP) as usize;
@@ -62,7 +74,7 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
 
     #[inline]
     pub fn insert(&mut self, addr: u64, words: T) {
-        if addr % STEP != 0 {
+        if !addr.is_multiple_of(STEP) {
             self.odd.insert(addr, words);
             return;
         }
@@ -74,7 +86,7 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
 
     #[inline]
     pub fn remove(&mut self, addr: u64) {
-        if addr % STEP != 0 {
+        if !addr.is_multiple_of(STEP) {
             self.odd.remove(&addr);
             return;
         }
@@ -87,7 +99,7 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
     /// The value at `addr` (`T::default()` when none).
     #[inline]
     pub fn get(&mut self, addr: u64) -> T {
-        if addr % STEP != 0 {
+        if !addr.is_multiple_of(STEP) {
             return self.odd.get(&addr).copied().unwrap_or_default();
         }
         let i = ((addr % PAGE) / STEP) as usize;
@@ -187,5 +199,22 @@ mod bits_tests {
         assert!(!c.holds(4096 + 32, [1, 2, 9]));
         c.remove(4096 + 32);
         assert_eq!(c.get(4096 + 32), [0, 0, 0]);
+    }
+
+    #[test]
+    fn paged_slot_mut_updates_existing_without_allocating_new_pages() {
+        let mut c: Paged<[u32; 3]> = Paged::default();
+        assert!(c.slot_mut(4096 + 32).is_none());
+        c.insert(4096 + 32, [1, 2, 3]);
+        let entry = c.slot_mut(4096 + 32).expect("page already allocated");
+        assert_eq!(*entry, [1, 2, 3]);
+        *entry = [4, 5, 6];
+        assert!(c.holds(4096 + 32, [4, 5, 6]));
+
+        // Unaligned (odd) addresses only return Some once present in `odd`.
+        assert!(c.slot_mut(4096 + 8).is_none());
+        c.insert(4096 + 8, [7, 8, 9]);
+        *c.slot_mut(4096 + 8).expect("odd entry exists") = [10, 11, 12];
+        assert!(c.holds(4096 + 8, [10, 11, 12]));
     }
 }

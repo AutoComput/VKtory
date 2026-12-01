@@ -5,7 +5,7 @@
 use crate::objects::{Kind, ObjectTable};
 use crate::scan::Scan;
 use std::collections::BTreeMap;
-use vicrec::restore::RangeSet;
+use vicrec::ranges::RangeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AddrClass {

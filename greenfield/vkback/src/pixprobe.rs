@@ -65,7 +65,7 @@ fn decode(fmt: vk::Format, px: &[u8]) -> Option<Vec<f32>> {
         F::R16G16B16A16_SFLOAT | F::R16G16_SFLOAT | F::R16_SFLOAT => px.chunks_exact(2).map(|c| crate::half_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
         F::R32G32B32A32_SFLOAT | F::R32G32_SFLOAT | F::R32_SFLOAT => px.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
         F::R32G32B32A32_UINT | F::R32G32_UINT | F::R32_UINT => px.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32).collect(),
-        F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB | F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB | F::R8G8_UNORM | F::R8_UNORM => px.iter().map(|&b| f32::from(b) / 255.0).collect(),
+        F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB | F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB | F::R8G8_UNORM | F::R8_UNORM | F::A8_UNORM_KHR => px.iter().map(|&b| f32::from(b) / 255.0).collect(),
         F::R8G8B8A8_UINT | F::R8G8_UINT | F::R8_UINT => px.iter().map(|&b| f32::from(b)).collect(),
         F::R8G8B8A8_SNORM | F::R8G8_SNORM | F::R8_SNORM => px.iter().map(|&b| (f32::from(b as i8) / 127.0).max(-1.0)).collect(),
         F::R16G16B16A16_UNORM | F::R16G16_UNORM | F::R16_UNORM => px.chunks_exact(2).map(|c| f32::from(u16::from_le_bytes([c[0], c[1]])) / 65535.0).collect(),

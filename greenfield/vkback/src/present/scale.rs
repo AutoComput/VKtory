@@ -78,7 +78,7 @@ pub fn flags_for(d: &Dev, fmt: vk::Format) -> Option<u32> {
     use vk::Format as F;
     Some(match fmt {
         F::R16_SFLOAT | F::R16G16_SFLOAT | F::R16G16B16A16_SFLOAT | F::R32_SFLOAT | F::R32G32_SFLOAT | F::R32G32B32A32_SFLOAT | F::B10G11R11_UFLOAT_PACK32 => 0,
-        F::R8G8B8A8_SRGB | F::B8G8R8A8_SRGB | F::A8B8G8R8_SRGB_PACK32 => 2,
+        F::R8G8B8A8_SRGB | F::B8G8R8A8_SRGB => 2,
         _ => 3,
     })
 }

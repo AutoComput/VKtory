@@ -41,23 +41,12 @@
 use crate::{bindlog, Memory, Result, State, WIN_SHIFT};
 use ash::vk;
 use std::collections::VecDeque;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// Binds queued before a flush is forced (one vkQueueBindSparse carries them all).
 const MAX_PENDING: usize = 1024;
-
-/// `UMEM_BIND_COALESCE` (ab, default on; `0` = off). Owner: streaming-3. Reason: the title unviews an
-/// address and views it again before the next flush, and "a range changed twice in one batch" then
-/// forced a flush of its own: one vkQueueBindSparse per ~75 binds, under the state lock, 744 ms per
-/// 5 s of the lock's hold in the streaming dip (streaming.md, hand-off 3). With it, a pending bind or
-/// unbind of exactly the same range is replaced instead: the GPU never sees the state in between,
-/// since the flush still comes before the next reader submission (`bind_wait`), after the reader work
-/// before it. Off: the earlier flush rule, for the device-loss hunt (devlost-3) should a loss ever
-/// point at binds. Removal: once a loss study no longer needs the old rule, the switch goes and
-/// coalescing stays. Runtime switch (`crate::switches`): read per queued bind, and both rules leave
-/// the queue in a state either rule handles (a flush or a replaced pending bind).
-pub(crate) static COALESCE: crate::switches::Switch = crate::switches::Switch::new("UMEM_BIND_COALESCE", crate::switches::Kind::Flag, 1);
 
 /// `UMEM_BIND_MERGE` (ab, default on; `0` = off). Owner: streaming-4. Reason: RADV's
 /// vkQueueBindSparse costs ~40 us per SparseMemoryBind in the streaming dip, and an unbind that
@@ -102,7 +91,7 @@ pub(crate) fn merge_adjacent(binds: &mut Vec<vk::SparseMemoryBind>) {
 pub(crate) struct Order {
     /// Signalled by each flush with its number.
     tl: vk::Semaphore,
-    /// Number of the last flush handed to the sparse queue (its vkQueueBindSparse returned).
+    /// Number of the last flush accepted by the sparse queue.
     queued: AtomicU64,
     /// Number of the last flush prepared (`prepare`, under the state lock); `queued <= taken`,
     /// the ones between wait in `outbox`.
@@ -174,7 +163,13 @@ impl Order {
         Ok(Order { tl, queued: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() })
     }
 
-    pub(crate) unsafe fn destroy(&self, device: &ash::Device) { device.destroy_semaphore(self.tl, None); }
+    /// # Safety
+    ///
+    /// `device` must be the one that made `self.tl`, and no queue may still use the semaphore.
+    pub(crate) unsafe fn destroy(&self, device: &ash::Device) {
+        // SAFETY: `tl` came from `device.create_semaphore` and the caller has drained the queues.
+        unsafe { device.destroy_semaphore(self.tl, None) };
+    }
 
     /// Binds were queued, or a flush prepared (under the state lock): the sender thread, if there is
     /// one, takes them (`Memory::start_bind_sender`; unpark is a lock-free flag, no wait).
@@ -187,6 +182,20 @@ impl Order {
     /// a flush is prepared and not sent, so the reader prepares and sends (`bind_wait`).
     fn published(&self) -> Option<u64> {
         (!self.dirty.load(Ordering::Acquire)).then(|| self.queued.load(Ordering::Acquire))
+    }
+
+    /// A rejected bind leaves the page table and the CPU's mapping state out of agreement.
+    /// End the run before publishing a value that would let dependent work use those mappings.
+    fn finish_bind(&self, n: u64, binds: usize, result: ash::prelude::VkResult<()>) {
+        if let Err(error) = result {
+            let last = self.queued.load(Ordering::Acquire);
+            // stderr lands in the run's log.txt. _exit bypasses the cleanup that can wait for
+            // missing timeline values, and avoids Wine's handling of SIGABRT on Unix threads.
+            let _ = writeln!(std::io::stderr(),
+                "umem: vkQueueBindSparse failed for batch {n} ({binds} binds): {error:?}; last submitted batch {last}; ending the run");
+            crate::os::exit_failure();
+        }
+        self.queued.store(n, Ordering::Release);
     }
 
     /// Flush `n` was handed to the queue and nothing else is pending (under the state lock): its
@@ -372,7 +381,9 @@ impl Memory {
         // is exactly this range: it is replaced (pending ranges never overlap each other, so the
         // last one starting before `e` is the only one that can).
         let overlap = st.pending_ranges.range(..e).next_back().filter(|(_, &pe)| pe > s).map(|(&ps, &pe)| (ps, pe));
-        if overlap == Some((s, e)) && COALESCE.on() {
+        // A pending bind or unbind of exactly the same range is replaced: the GPU never sees the
+        // state in between, since the flush still comes before the next reader submission.
+        if overlap == Some((s, e)) {
             self.drop_pending(st, s, e);
             bindlog::coalesced(s, e - s);
         } else if overlap.is_some() || st.pending.len() >= MAX_PENDING {
@@ -494,18 +505,7 @@ impl Memory {
                     let _t = crate::span!("bind flush: vkQueueBindSparse");
                     unsafe { self.device.queue_bind_sparse(self.sparse_queue, &bi, vk::Fence::null()) }
                 };
-                if let Err(e) = r {
-                    // The later flushes wait for this number: it is signalled without the binds, so
-                    // the chain goes on; the binds are lost, logged with their count (rule 5). A failing call
-                    // here is a lost device in practice.
-                    self.log(&format!("sparse flush {} failed ({e}): {} binds dropped, its number signalled without them", b.n, b.sent));
-                    let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&b.wvals).signal_semaphore_values(&svals);
-                    let bare = [vk::BindSparseInfo::default().wait_semaphores(&b.waits).signal_semaphores(&sig).push_next(&mut tsi)];
-                    if let Err(e) = unsafe { self.device.queue_bind_sparse(self.sparse_queue, &bare, vk::Fence::null()) } {
-                        self.log(&format!("sparse flush {}: the bare signal failed too ({e})", b.n));
-                    }
-                }
-                o.queued.store(b.n, Ordering::Release);
+                o.finish_bind(b.n, b.sent, r);
                 bindlog::flushed(infos.len(), b.n, b.after, b.queued, b.sent);
             }
         }
@@ -563,12 +563,19 @@ impl Memory {
     /// Chunks whose memory is kept for the GPU (`bury`), not freed yet (tests, diagnostics).
     pub fn buried(&self) -> usize { crate::lockwait::lock(&self.state).unwrap().graveyard.len() }
 
-    /// Teardown: everything buried is freed (the device is idle).
+    /// Teardown: everything buried is freed.
+    ///
+    /// # Safety
+    ///
+    /// The device must be idle: no submission may still use these buffers or memories. `st` must be
+    /// the state this `Order` was made with.
     pub(crate) unsafe fn reap_all(&self, st: &mut State) {
         for d in st.graveyard.drain(..) {
-            self.device.destroy_buffer(d.buffer, None);
-            self.device.free_memory(d.memory, None);
-            crate::os::close(d.fd);
+            // SAFETY: both handles were made by `self.device` and the device is idle per contract.
+            unsafe { self.device.destroy_buffer(d.buffer, None) };
+            unsafe { self.device.free_memory(d.memory, None) };
+            // SAFETY: `d.fd` is the chunk's own handle, and nothing else owns it here.
+            unsafe { crate::os::close(d.fd) };
         }
     }
 }
@@ -585,6 +592,35 @@ mod tests {
 
     fn order() -> Order {
         Order { tl: vk::Semaphore::null(), queued: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() }
+    }
+
+    #[test]
+    fn rejected_sparse_bind_ends_the_run_without_advancing_the_timeline() {
+        const CHILD: &str = "SPARSE_BIND_TEST_ERROR";
+        if let Ok(raw) = std::env::var(CHILD) {
+            let order = order();
+            order.taken.store(2, Ordering::Release);
+            order.mark_dirty();
+            order.finish_bind(1, 3, Ok(()));
+            assert_eq!(order.queued.load(Ordering::Acquire), 1);
+            assert_eq!(order.published(), None);
+            let error = vk::Result::from_raw(raw.parse().unwrap());
+            order.finish_bind(2, 4, Err(error));
+            panic!("a rejected sparse bind returned to the submission loop");
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        for error in [vk::Result::ERROR_OUT_OF_DEVICE_MEMORY, vk::Result::ERROR_DEVICE_LOST] {
+            let output = std::process::Command::new(&exe)
+                .args(["--exact", "binds::tests::rejected_sparse_bind_ends_the_run_without_advancing_the_timeline", "--nocapture"])
+                .env(CHILD, error.as_raw().to_string())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(crate::os::EXIT_FAILURE), "{stderr}");
+            let expected = format!("batch 2 (4 binds): {error:?}; last submitted batch 1");
+            assert!(stderr.contains(&expected), "{stderr}");
+        }
     }
 
     /// The interleaving of a flush on one thread (binds queued, the flush's call, its publish) with a

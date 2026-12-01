@@ -2516,6 +2516,10 @@ fn every_f32_comparison_answers_nans_as_ieee() {
             pairs.push([a, b, 0, 0]);
         }
     }
+    // The v_cmp_n* forms are "not (a op b)": true when either side is NaN. The negated
+    // comparisons are that definition, not a style choice. `a < b || a > b` (v_cmp_lg) is false on
+    // NaN where `a != b` is true: double_comparisons' rewrite would change the reference.
+    #[allow(clippy::neg_cmp_op_on_partial_ord, clippy::double_comparisons)]
     let ieee = |op: u16, a: f32, b: f32| -> bool {
         let un = a.is_nan() || b.is_nan();
         match op {

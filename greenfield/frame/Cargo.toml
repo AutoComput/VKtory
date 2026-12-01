@@ -10,3 +10,6 @@ vicrec = { path = "../vicrec" }
 victory-formats = { path = "../../crates/victory-formats" }
 blake3 = "1"
 lz4_flex = "0.14"
+
+[lints]
+workspace = true

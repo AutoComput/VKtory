@@ -31,34 +31,34 @@ pub mod list;
 pub mod unixgate;
 pub mod object;
 pub mod pipeline;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub mod record;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) mod vklive;
 /// DirectStorage requests and bytes since the last title present (victory-hle dstorage
 /// `enqueue_request`), for the frame flight recorder (vklive.rs `frame_note`, vkback frec.rs).
 pub static FRAME_IO: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 /// Heap-sync microseconds since the last title present (`descriptor::sync_heaps`, all threads), the same.
 pub(crate) static FRAME_SYNC_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod maporder;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod deserialize;
 
 /// victory-hle (its input poll thread): hotkey `vk` (a Windows virtual-key code, F1-F12) went down; vkback
 /// maps it to an action (greenfield/vkback hotkey.rs). Nothing without vkback live.
 pub fn hotkey(vk: u8) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     vklive::hotkey(vk);
-    #[cfg(not(all(windows, feature = "diagnostics")))]
+    #[cfg(not(windows))]
     let _ = vk;
 }
 
 /// victory-hle: the title made its top-level window `hwnd`; vkback presents into it.
 pub fn title_window_made(hwnd: usize) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     vklive::title_window_made(hwnd);
-    #[cfg(not(all(windows, feature = "diagnostics")))]
+    #[cfg(not(windows))]
     let _ = hwnd;
 }
 pub mod query;
@@ -75,8 +75,6 @@ mod cores;
 pub mod shader_cache;
 pub mod signature;
 mod switch;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod ab;
 pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;
@@ -101,17 +99,10 @@ pub(crate) fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
-/// off while the title runs (`ab`).
-#[cfg(all(windows, feature = "diagnostics"))]
-pub fn switched(switch: &str) -> Option<bool> {
-    ab::pick(switch)
-}
-
 /// victory-hle (xmem's page remaps): `n` more of counter `which` on the vkback stats line
 /// (0 page ops asked, 1 of them the page already there and skipped, 2 CopyPageMappings calls,
 /// 3 their pages, 4 of those pages kind 1, one pool page shown at many addresses).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub fn count_page_ops(which: usize, n: u64) {
     if let Some(c) = vklive::PAGE_OPS.get(which) {
         c.fetch_add(n, std::sync::atomic::Ordering::Relaxed);

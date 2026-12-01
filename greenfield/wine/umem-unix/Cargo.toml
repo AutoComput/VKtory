@@ -11,3 +11,6 @@ crate-type = ["cdylib"]
 libc = "=0.2.191"
 ash = "=0.38.0"
 umem = { path = "../../umem" }
+
+[lints]
+workspace = true

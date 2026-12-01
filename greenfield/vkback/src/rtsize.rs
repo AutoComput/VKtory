@@ -1,0 +1,164 @@
+//! Memory report census (`UMEM_MEMREPORT`) of the GPU-written textures (render target, depth, UAV) in the arena:
+//! our image's size next to the title's, their title address, the memory two of them share (by title address and by
+//! the device memory behind it), and what umem has under them (committed, backed). Says how much VRAM binding them in
+//! place over their title memory could save and which of them share memory (rtsize, 2026-12-01; memory-placement.md).
+
+use crate::{img_bytes, ResourceDesc, VulkanBackend};
+use crate::fx::HashMap;
+
+/// One GPU-written texture of the census.
+struct Target {
+    /// Title address (0: no memory) or none: made without one.
+    address: Option<u64>,
+    /// The title's bytes: the console layout's data planes (`frame::texture::console_layout`), none without one.
+    title: Option<u64>,
+    /// Our image's memory (its arena piece: RADV's memory requirements) and `img_bytes`' estimate.
+    ours: u64,
+    estimate: u64,
+    desc: ResourceDesc,
+    /// The frame it was last a render or depth target in (`Targets::bound_in`).
+    bound: Option<u64>,
+}
+
+/// Every pair of `spans` (start, length, owner) of two owners that overlap: the bytes each pair shares, summed over
+/// its spans. Spans of one owner do not pair.
+fn pairs(mut spans: Vec<(u64, u64, usize)>) -> HashMap<(usize, usize), u64> {
+    spans.sort_unstable();
+    let mut out: HashMap<(usize, usize), u64> = HashMap::default();
+    for (i, &(s, l, a)) in spans.iter().enumerate() {
+        let e = s + l;
+        for &(s2, l2, b) in spans[i + 1..].iter().take_while(|r| r.0 < e) {
+            if a != b {
+                *out.entry((a.min(b), a.max(b))).or_default() += e.min(s2 + l2) - s2;
+            }
+        }
+    }
+    out
+}
+
+/// Bytes `ranges` (start, length) cover, each byte once.
+fn union_len(ranges: &[(u64, u64)]) -> u64 {
+    let mut v = ranges.to_vec();
+    v.sort_unstable();
+    let (mut total, mut end) = (0u64, 0u64);
+    for (s, l) in v {
+        let e = s + l;
+        if e > end {
+            total += e - s.max(end);
+            end = e;
+        }
+    }
+    total
+}
+
+const fn mb(b: u64) -> u64 {
+    b >> 20
+}
+
+/// "N pairs X MB", and how many of them (and MB) `f` holds for, per label.
+fn pair_line(p: &HashMap<(usize, usize), u64>, parts: &[(&str, &dyn Fn(usize, usize) -> bool)]) -> String {
+    let mut s = format!("{} pairs {} MB", p.len(), mb(p.values().sum()));
+    for (label, f) in parts {
+        let (n, b) = p.iter().filter(|(k, _)| f(k.0, k.1)).fold((0, 0), |(n, s), (_, &b)| (n + 1, s + b));
+        s += &format!(", {label} {n} ({} MB)", mb(b));
+    }
+    s
+}
+
+impl VulkanBackend {
+    /// The census line (memory report, every few seconds: never per frame).
+    pub(crate) fn rtsize_report(&self) -> String {
+        let started = std::time::Instant::now();
+        let all: Vec<Target> = self
+            .images
+            .iter()
+            .filter(|(_, i)| i.desc.flags & 7 != 0)
+            .filter_map(|(&id, i)| {
+                let piece = self.arena_of.get(&i.image)?;
+                let title = frame::texture::console_layout(&i.desc).map(|l| l.size);
+                Some(Target { address: self.targets.own(id), title, ours: piece.2, estimate: img_bytes(i), desc: i.desc, bound: self.targets.bound_in(id) })
+            })
+            .collect();
+        let sum = |f: &dyn Fn(&Target) -> Option<u64>| all.iter().filter_map(f).sum::<u64>();
+        let (ours, est, title) = (sum(&|t| Some(t.ours)), sum(&|t| Some(t.estimate)), sum(&|t| t.title));
+        let no_layout = all.iter().filter(|t| t.title.is_none()).count();
+        let (larger, larger_b) = all.iter().filter_map(|t| t.title.filter(|&s| t.ours > s).map(|s| t.ours - s)).fold((0, 0), |(n, b), d| (n + 1, b + d));
+        // Ours within the title's bytes: the size, at least, fits in place (alignment not looked at).
+        let fits: u64 = all.iter().filter(|t| t.title.is_some_and(|s| t.ours <= s)).map(|t| t.ours).sum();
+        let (smaller, smaller_b) = all.iter().filter_map(|t| t.title.filter(|&s| t.ours < s).map(|s| s - t.ours)).fold((0, 0), |(n, b), d| (n + 1, b + d));
+        let count = |f: &dyn Fn(&Target) -> bool| {
+            let v: Vec<&Target> = all.iter().filter(|t| f(t)).collect();
+            format!("{} ({} MB ours)", v.len(), mb(v.iter().map(|t| t.ours).sum()))
+        };
+        let (none, zero) = (count(&|t| t.address.is_none()), count(&|t| t.address == Some(0)));
+        // Title ranges: the texture's own address, the title's size (ours where the layout is unknown).
+        let ranges: Vec<(usize, u64, u64)> = all.iter().enumerate().filter_map(|(k, t)| t.address.filter(|&a| a != 0).map(|a| (k, a, t.title.unwrap_or(t.ours)))).collect();
+        let raw: u64 = ranges.iter().map(|r| r.2).sum();
+        let same_desc = |a: usize, b: usize| all[a].desc == all[b].desc;
+        let same_frame = |a: usize, b: usize| all[a].bound.is_some() && all[a].bound == all[b].bound;
+        let by_title = pairs(ranges.iter().map(|&(k, a, l)| (a, l, k)).collect());
+        let title_line = pair_line(&by_title, &[("same start and size", &|a, b| all[a].address == all[b].address && all[a].title == all[b].title), ("same description", &same_desc)]);
+        let mem = self.tm.as_ref().map(|t| {
+            let flat: Vec<(u64, u64)> = ranges.iter().map(|&(_, a, l)| (a, l)).collect();
+            let u = t.m.under(&flat);
+            let committed: u64 = u.committed.iter().sum();
+            // The same pairs by the device memory behind the title ranges: two textures over one physical byte,
+            // through the same title address or through two views of the same pages.
+            let mut spans = vec![];
+            let mut pieces = vec![];
+            for &(k, a, l) in &ranges {
+                pieces.clear();
+                t.m.pieces(a, l, &mut pieces);
+                spans.extend(pieces.iter().map(|p| (p.backing, p.len, k)));
+            }
+            let by_mem = pairs(spans);
+            let mem_line = pair_line(&by_mem, &[
+                ("at different title addresses", &|a, b| all[a].address != all[b].address),
+                ("same description", &same_desc),
+                ("same description at different title addresses", &|a, b| same_desc(a, b) && all[a].address != all[b].address),
+                ("both targets in the same frame", &same_frame),
+            ]);
+            let k = |v: [u64; 3]| format!("VRAM {} GTT {} GTT-WC {}", mb(v[0]), mb(v[1]), mb(v[2]));
+            format!(
+                "; under them: title addresses {} MB, committed {} (not committed {} MB), backed {}; sharing device memory: {mem_line}",
+                mb(union_len(&flat)),
+                k(u.committed),
+                mb(union_len(&flat).saturating_sub(committed)),
+                k(u.backed)
+            )
+        }).unwrap_or_default();
+        format!(
+            "GPU-written arena images {}: ours {} MB (estimate {} MB), title's {} MB (data planes; no console layout {no_layout}); ours larger for {larger} (+{} MB; the others fit by size, {} MB ours), smaller for {smaller} (-{} MB); with a title address {} ({} MB title), at 0 {zero}, none {none}; sharing title addresses: {title_line}{mem}; census {} us",
+            all.len(),
+            mb(ours),
+            mb(est),
+            mb(title),
+            mb(larger_b),
+            mb(fits),
+            mb(smaller_b),
+            ranges.len(),
+            mb(raw),
+            started.elapsed().as_micros()
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pairs, union_len};
+
+    #[test]
+    fn every_overlapping_pair_counts_once_with_its_bytes() {
+        // Owner 0 holds 1 and 2 (2 in two spans) and, in a second span, 10 bytes of 3; 1 and 2 share nothing.
+        let p = pairs(vec![(0, 100, 0), (10, 20, 1), (40, 10, 2), (60, 10, 2), (100, 50, 3), (100, 10, 0)]);
+        assert_eq!(p.len(), 3);
+        assert_eq!((p[&(0, 1)], p[&(0, 2)], p[&(0, 3)]), (20, 20, 10));
+        assert_eq!(union_len(&[(0, 100), (10, 20), (100, 50)]), 150);
+    }
+
+    #[test]
+    fn apart_spans_share_nothing() {
+        assert!(pairs(vec![(0, 10, 0), (20, 10, 1)]).is_empty());
+        assert_eq!(union_len(&[(0, 10), (20, 10)]), 20);
+    }
+}

@@ -9,6 +9,9 @@ The goal is to run the title the way the console runs it: same results, same tim
 have to choose, the question is never "what looks good?" or "what makes the symptom go away?", but "what does the
 console do?". A change names the console behaviour it reproduces.
 
+"The console" means both consoles the title ships for: the Series X version has to run as on a Series X, and the
+Series S version as on a Series S. A fix that makes one right and leaves the other wrong is half a fix.
+
 ## Correct beats good-looking
 
 A technically correct fix stays, even if it makes something look or play worse for now. Correct code that shows a
@@ -76,11 +79,16 @@ paths for systems we don't target, toggles whose question has been answered. One
 forks or upstream are hints: we understand them and re-implement them in our own structure instead of keeping code
 shaped for cheap ports.
 
-## One target system, optimised to the end
+## One platform, one reference system, optimised to the end
 
-VKtory targets one system: Linux, AMD RDNA4 with RADV. That focus is what lets us use everything this hardware and
-driver offer. Work for other GPUs or operating systems is welcome only when it doesn't limit optimising for the
-target and doesn't make the code worse.
+VKtory supports Linux with AMD RDNA2 or newer on RADV, and should work on all of it; an RX 9070 XT (RDNA4) is the
+reference system every measurement is made on, not the only system that counts (maintainer 2026-12-01). That focus
+is what lets us use everything this hardware and driver offer. Work for other GPUs or operating systems is welcome
+only when it doesn't limit optimising for AMD on Linux and doesn't make the code worse.
+
+Smaller cards are served by optimising, not by compromising: making the title fit in 8 GB of video memory is welcome
+when it is a real saving (less memory, slack given back, better residency) that helps every card; a design change
+made only to fit, such as a separate low-memory path, is not (maintainer 2026-12-01).
 
 *Example (where parity and practicality meet):* the console presents with vsync, and so does VKtory, but not with
 the double-buffered behaviour that drops a frame that's slightly late from 30 to 20 or 15 fps. A late frame shows at

@@ -7,7 +7,6 @@ publish = false
 
 [dependencies]
 frame = { path = "../frame" }
-# The tex-diff differential (src/bin/vk-texdiff.rs) mirrors the D3D12 path over victory-formats.
 victory-formats = { path = "../../crates/victory-formats" }
 ash = "=0.38.0"
 serde_json = "1"
@@ -27,3 +26,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 [dev-dependencies]
 # Only for the check that the t255 layout matches the translator (tests::slot_tables_match_the_translator).
 victory-shader = { path = "../../crates/victory-shader" }
+
+[lints]
+workspace = true

@@ -126,49 +126,49 @@ impl VulkanBackend {
 
     /// `Backend::write_view`: slot `v.addr` shows the view its words resolved to.
     pub(crate) fn write_slot(&mut self, v: &SlotView) {
-        self.write_slot_uncounted(v);
+        self.write_slot_uncounted(v.addr, v.words, v.resolved.as_ref());
         // Counted, not timed (two clock reads per write were a measurable cost; the time is in
         // live's slot_reads).
         self.pf_count("be: write_view (descriptor writes; count only)");
     }
 
-    pub(crate) fn write_slot_uncounted(&mut self, v: &SlotView) {
-        if self.precise && !self.direct && self.epoch_reads.contains(&v.addr) {
+    pub(crate) fn write_slot_uncounted(&mut self, addr: u64, words: [u32; 3], resolved: ResolvedRef<'_>) {
+        if self.precise && !self.direct && self.epoch_reads.contains(&addr) {
             self.conflict = true;
         }
         let mut body = || -> Exit {
-        let Resolved::View(view) = &v.resolved else {
-            self.note("slot is not a view", || format!("{:#x} {:x?}", v.addr, v.words));
+        let ResolvedRef::View(view) = resolved else {
+            self.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
             // As D3D12: a slot that names no view (any more) reads as null, not as the view it
             // held before.
-            if matches!(v.resolved, Resolved::NotAView(_) | Resolved::Stale) {
-                if let Some(index) = self.slot_index(v.addr) {
-                    // What a view write resets first (below), so the slot is null in every part:
-                    // as victory-gpu's `HostHeap::make_at` with no view kept (`null_for`, then
-                    // `twin_made(index, false)`, `keep(index, None)`). Until 2026-11-27 this path
-                    // left the slot's twin and stride entries, so a nulled slot that had shown a
-                    // depth texture's twin still marked the twin written at every read.
-                    self.slot_reset(index);
-                    self.write_null_slot(index);
-                }
+            if matches!(resolved, ResolvedRef::NotAView(_) | ResolvedRef::Stale)
+                && let Some(index) = self.slot_index(addr)
+            {
+                // What a view write resets first (below), so the slot is null in every part:
+                // as victory-gpu's `HostHeap::make_at` with no view kept (`null_for`, then
+                // `twin_made(index, false)`, `keep(index, None)`). Until 2026-11-27 this path
+                // left the slot's twin and stride entries, so a nulled slot that had shown a
+                // depth texture's twin still marked the twin written at every read.
+                self.slot_reset(index);
+                self.write_null_slot(index);
             }
-            return Exit::Final("the words resolve to no view; live caches only resolved words (live/slots.rs), so the next read resolves them again");
+            return Exit::Final("the words resolve to no view; live caches words that are no view (the tag) and tries table misses again (live/slots.rs)");
         };
         // The console's sampler description, as victory-gpu's sampler::console turns it into the
         // D3D12 form (filter, address x3, bias, anisotropy, comparison, border x4, min/max LOD).
-        let console_sampler = if let View::ConsoleSampler(c) = view { Some(console_sampler(c)) } else { None };
+        let console_sampler = if let ViewRef::ConsoleSampler(c) = view { Some(console_sampler(c)) } else { None };
         let view = match &console_sampler {
-            Some(w) => &View::Sampler(*w),
+            Some(w) => ViewRef::Sampler(w),
             None => view,
         };
-        if let View::Sampler(w) = view {
-            let Some(h) = self.heaps.values().find(|h| h.kind == 1 && v.addr >= h.start && v.addr < h.start + u64::from(h.count) * 16) else {
-                self.fail("sampler slot outside the sampler heap", || format!("{:#x}", v.addr));
+        if let ViewRef::Sampler(w) = view {
+            let Some(h) = self.heaps.values().find(|h| h.kind == 1 && addr >= h.start && addr < h.start + u64::from(h.count) * 16) else {
+                self.fail("sampler slot outside the sampler heap", || format!("{addr:#x}"));
                 return Exit::Uncached;
             };
-            let idx = ((v.addr - h.start) / 16) as u32;
+            let idx = ((addr - h.start) / 16) as u32;
             if idx >= 2048 {
-                self.fail("sampler slot past the 2048 of the backend's sampler heap (not written)", || format!("{:#x} slot {idx}", v.addr));
+                self.fail("sampler slot past the 2048 of the backend's sampler heap (not written)", || format!("{addr:#x} slot {idx}"));
                 return Exit::Uncached;
             }
             let q = viewdesc::sampler(w);
@@ -199,8 +199,8 @@ impl VulkanBackend {
                 }
             }
         }
-        let Some(index) = self.slot_index(v.addr) else {
-            self.fail("view slot outside the CBV/SRV/UAV heap", || format!("{:#x}", v.addr));
+        let Some(index) = self.slot_index(addr) else {
+            self.fail("view slot outside the CBV/SRV/UAV heap", || format!("{addr:#x}"));
             // Not written: the live side must not take these words for written (`slot_cache`).
             return Exit::Uncached;
         };
@@ -214,85 +214,78 @@ impl VulkanBackend {
             self.slot_writes.1 += 1;
         }
         if self.watch.is_some() || crate::envc!("VKB_WATCH_SHADER").is_ok() {
-            self.slot_dbg.insert(index, format!("{:?}", view).chars().take(400).collect());
+            self.slot_dbg.insert(index, format!("{:?}", view.to_owned()).chars().take(400).collect());
         }
         if index >= self.cfg.heap_slots {
             self.fail("slot beyond the descriptor array", || format!("{index}"));
             return Exit::Final("the slot's index is past the backend's descriptor array (cfg.heap_slots), whatever its words");
         }
         match view {
-            View::Constant { address, size } => {
-                let _ = self.write_buffer(index, v.addr, 0, *address, u64::from(*size), 0, true, false, None, false);
+            ViewRef::Constant { address, size } => {
+                let _ = self.write_buffer(index, addr, 0, address, u64::from(size), 0, true, false, None, false);
                 return Exit::Written;
             }
-            View::Shader { resource, desc: Some(d) } if d[1] == 1 => {
+            ViewRef::Shader { resource, desc: Some(d) } if d[1] == 1 => {
                 let (first, num, stride, raw) = viewdesc::buffer(true, d);
-                let Some(&(base, rsize)) = self.buffers.get(resource) else {
+                let Some(&(base, rsize)) = self.buffers.get(&resource) else {
                     self.write_null_slot(index);
-                    if *resource == 0 {
+                    if resource == 0 {
                         return Exit::Final("the words name no buffer (resource 0)");
                     }
                     // Its creation may not have been seen yet.
-                    let (r, f) = (*resource, self.frame_no);
+                    let (r, f) = (resource, self.frame_no);
                     self.fail("buffer view of an unknown buffer", || format!("{r:#x} {}", gone_text(r, f)));
                     return Exit::Retry;
                 };
-                self.write_buffer_view(index, v.addr, true, base, rsize, d[0], first, num, stride, raw);
+                self.write_buffer_view(index, addr, true, base, rsize, d[0], first, num, stride, raw);
                 return Exit::Written;
             }
-            View::Unordered { resource, desc: Some(d), .. } if d[1] == 1 => {
+            ViewRef::Unordered { resource, desc: Some(d), .. } if d[1] == 1 => {
                 let (first, num, stride, raw) = viewdesc::buffer(false, d);
-                let Some(&(base, rsize)) = self.buffers.get(resource) else {
+                let Some(&(base, rsize)) = self.buffers.get(&resource) else {
                     self.write_null_slot(index);
-                    if *resource == 0 {
+                    if resource == 0 {
                         return Exit::Final("the words name no buffer (resource 0)");
                     }
                     // Its creation may not have been seen yet.
-                    let (r, f) = (*resource, self.frame_no);
+                    let (r, f) = (resource, self.frame_no);
                     self.fail("buffer view of an unknown buffer", || format!("{r:#x} {}", gone_text(r, f)));
                     return Exit::Retry;
                 };
-                self.write_buffer_view(index, v.addr, false, base, rsize, d[0], first, num, stride, raw);
+                self.write_buffer_view(index, addr, false, base, rsize, d[0], first, num, stride, raw);
                 return Exit::Written;
             }
             // A ray-tracing structure's view has no resource and names its structure by address.
-            View::Shader { desc: Some(d), .. } if d[1] == viewdesc::SRV_STRUCTURE => {
-                self.write_structure_view(index, v.addr, viewdesc::structure(d), d);
+            ViewRef::Shader { desc: Some(d), .. } if d[1] == viewdesc::SRV_STRUCTURE => {
+                self.write_structure_view(index, addr, viewdesc::structure(d), d);
                 return Exit::Written;
             }
-            View::Placed { unordered: false, desc: d, .. } if d[1] == viewdesc::SRV_STRUCTURE => {
-                let words: &[u32; 10] = d[..10].try_into().expect("a placed description has 16 words");
-                self.write_structure_view(index, v.addr, viewdesc::structure(words), words);
+            ViewRef::Placed { unordered: false, desc: d, .. } if d[1] == viewdesc::SRV_STRUCTURE => {
+                self.write_structure_view(index, addr, viewdesc::structure(d), d);
                 return Exit::Written;
             }
-            View::Placed { unordered, resource, desc: d } if resource[0] == 1 => {
-                let base = u64::from(d[10]) | u64::from(d[11]) << 32;
+            ViewRef::Placed { unordered, address, resource, desc: d, .. } if resource[0] == 1 => {
                 let rsize = u64::from(resource[4]) | u64::from(resource[5]) << 32;
-                // Words 0-9 are a plain D3D12 SRV/UAV description (words 10/11 the address), decoded
+                // Words 0-9 are a plain D3D12 SRV/UAV description (`address` was words 10/11), decoded
                 // through the same layout as a resource's buffer view, FirstElement included: as
-                // victory-gpu `buffer_range` / `unordered_range` (descriptor/host.rs:3500-3630), which
-                // read `srv_desc(desc[..10])` / `uav_desc(..)` and start at base + FirstElement * element.
-                // The old "first-element field holds other bits" note was about word 3, the SRV
-                // padding word, read before the union offset was fixed (title-crash.md round 5).
-                let words: &[u32; 10] = d[..10].try_into().expect("a placed description has 16 words");
-                let (first, num, stride, raw) = viewdesc::buffer(!*unordered, words);
+                // victory-gpu `buffer_range` / `unordered_range` (descriptor/host.rs: `srv_desc` /
+                // `uav_desc` start at base + FirstElement * element).
+                let (first, num, stride, raw) = viewdesc::buffer(!unordered, d);
                 // Format 39 (R32_TYPELESS) reads raw as before, flag or not (the stride table says untyped).
                 let raw = raw || d[0] == 39;
                 if first != 0 {
                     self.note("placed buffer view with a first element", || format!("slot {index} first {first} num {num} stride {stride} fmt {}", d[0]));
                 }
-                self.write_buffer_view(index, v.addr, !*unordered, base, rsize, d[0], first, num, stride, raw);
+                self.write_buffer_view(index, addr, !unordered, address, rsize, d[0], first, num, stride, raw);
                 return Exit::Written;
             }
             _ => {}
         }
-        let placed_desc;
         let (srv, resource, desc) = match view {
-            View::Shader { resource, desc } => (true, *resource, desc),
-            View::Unordered { resource, desc, .. } => (false, *resource, desc),
-            View::Placed { unordered, resource: r, desc: d } => {
-                let address = view.placed_address().unwrap_or(0);
-                self.life.heap = v.addr - u64::from(index) * 32;
+            ViewRef::Shader { resource, desc } => (true, resource, desc),
+            ViewRef::Unordered { resource, desc, .. } => (false, resource, desc),
+            ViewRef::Placed { unordered, address, resource: r, desc: d, .. } => {
+                self.life.heap = addr - u64::from(index) * 32;
                 // Without the filler of the layout (words 1 and 13: what the title's stack held),
                 // as victory-gpu's `without_filler`: two views of one texture that differ only
                 // there are one texture.
@@ -310,16 +303,17 @@ impl VulkanBackend {
                 for (i, w) in r.iter().enumerate() {
                     b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
                 }
+                let parsed_rd = ResourceDesc::parse(&b);
                 // A view placed over a texture the GPU writes (an R9G9B9E5 view of an R32_UINT
                 // texture compute writes: the sky, the light probes) shows that texture, through
                 // a view of the other format, as victory-gpu's `alias_of` does; a texture filled
                 // from title memory, which nothing writes, read black.
                 let ta = crate::tick::Tick::now();
-                let alias = ResourceDesc::parse(&b).and_then(|rd| self.alias_at(address, &rd));
+                let alias = parsed_rd.as_ref().and_then(|rd| self.alias_at(address, rd));
                 self.pf("be:   placed: key, alias_at", ta);
                 if address == 0 {
                     // Diagnostic: views at address 0, and those a target registered at 0 answers
-                    // (`targets_at` holds one id per address: a shared key, not an identity).
+                    // (`targets` holds one id per address: a shared key, not an identity).
                     self.at_zero.0 += 1;
                     if alias.is_some() {
                         self.at_zero.1 += 1;
@@ -328,15 +322,15 @@ impl VulkanBackend {
                 let id = alias.unwrap_or(id);
                 if alias.is_none() {
                     // The level the view starts at, as victory-gpu's `resource::first_mip`
-                    // (resource.rs:1312): shader views of 2D textures (dimension 4) only.
-                    let first = if !*unordered && d[1] == 4 { d[4].min(15) } else { 0 };
-                    let filled = ResourceDesc::parse(&b).is_some_and(|rd| rd.flags & 7 == 0);
+                    // (resource.rs): shader views of 2D textures (dimension 4) only.
+                    let first = if !unordered && d[1] == 4 { d[4].min(15) } else { 0 };
+                    let filled = parsed_rd.as_ref().is_some_and(|rd| rd.flags & 7 == 0);
                     let ta = crate::tick::Tick::now();
-                    self.hold_lower(id, first, filled, v.addr - u64::from(index) * 32, index);
+                    self.hold_lower(id, first, filled, addr - u64::from(index) * 32, index);
                     self.pf("be:   placed: hold_lower", ta);
                 }
                 if alias.is_none() && !self.images.contains_key(&id) {
-                    let Some(rd) = ResourceDesc::parse(&b) else {
+                    let Some(rd) = parsed_rd else {
                         self.fail("placed view with a bad resource description", || format!("{r:x?}"));
                         self.write_null_slot(index);
                         return Exit::Final("the resource description is part of the slot's words");
@@ -356,7 +350,7 @@ impl VulkanBackend {
                         self.lazy.insert(id, (rd, frame::texture::TexKey::Placed { address, desc: *r }));
                         self.note("texture refused (VRAM budget)", || format!("placed {address:#x} {}x{}", rd.width, rd.height));
                         self.write_null_slot(index);
-                        self.refused_slots.insert(v.addr);
+                        self.refused_slots.insert(addr);
                         return Exit::Own("refused_slots: uncached and written again when there is room (room_for_textures)");
                     }
                     self.lazy.remove(&id);
@@ -368,13 +362,13 @@ impl VulkanBackend {
                             self.images.insert(id, i);
                             self.unnamed.insert(id, (std::time::Instant::now(), self.frame_no));
                             let ta = crate::tick::Tick::now();
-                            self.supersede_placed(id, address, *r, v.addr - u64::from(index) * 32);
+                            self.supersede_placed(id, address, *r, addr - u64::from(index) * 32);
                             self.pf("be:   placed: supersede_placed", ta);
                             if rd.flags & 7 != 0 {
                                 if address == 0 {
                                     self.at_zero.2 += 1;
                                 }
-                                self.target_at(address, id);
+                                self.targets.insert(address, id);
                             }
                         }
                         Err(e) => {
@@ -384,10 +378,7 @@ impl VulkanBackend {
                         }
                     }
                 }
-                let mut w = [0u32; 10];
-                w.copy_from_slice(&d[..10]);
-                placed_desc = Some(w);
-                (!*unordered, id, &placed_desc)
+                (!unordered, id, Some(d))
             }
             other => {
                 self.fail("view kind not supported yet", || format!("{other:?}").chars().take(100).collect());
@@ -396,7 +387,7 @@ impl VulkanBackend {
             }
         };
         let Some(desc) = desc else {
-            self.fail("view without description", || format!("{:#x}", v.addr));
+            self.fail("view without description", || format!("{addr:#x}"));
             self.write_null_slot(index);
             return Exit::Final("the words name a view record without a description");
         };
@@ -406,7 +397,7 @@ impl VulkanBackend {
                 residency::Ensured::Made => {}
                 residency::Ensured::NoRoom => {
                     self.write_null_slot(index);
-                    self.refused_slots.insert(v.addr);
+                    self.refused_slots.insert(addr);
                     return Exit::Own("refused_slots: uncached and written again when there is room (room_for_textures)");
                 }
                 // Not for want of room: `refused_slots` waits for room to come back, which it
@@ -417,9 +408,14 @@ impl VulkanBackend {
                 }
             }
         }
-        let r = if resource == 0 {
-            self.null_view(desc[1], !srv)
-        } else {
+        // D3D12's shader view of resource 0 is a null descriptor, as vkd3d-proton makes it
+        // (docs/learnings/parity.md). A robustness2 null descriptor reads zero for every
+        // dimension and format; a 1x1 image with no fill reads whatever its memory held.
+        if resource == 0 {
+            self.write_null_slot(index);
+            return Exit::Final("the words name no image (resource 0)");
+        }
+        let r = {
             let Some(img) = self.images.get(&resource) else {
                 let (f, lazy) = (self.frame_no, self.lazy.contains_key(&resource));
                 self.fail("view of a resource without an image", || format!("{resource:#x} {} lazy {lazy}", gone_text(resource, f)));
@@ -470,7 +466,9 @@ impl VulkanBackend {
                 }
             }
             let key = ViewKey { image: img.image, ty, fmt: vfmt, mip, mips, layer, layers, min_lod, comps: viewdesc::components(srv, desc, img.depth) };
-            if let Some(d) = self.slot_dbg.get_mut(&index) {
+            if !self.slot_dbg.is_empty()
+                && let Some(d) = self.slot_dbg.get_mut(&index)
+            {
                 d.push_str(&format!(" => {ty:?} {vfmt:?} mips {mip}+{mips} layers {layer}+{layers} of {}x{} ({} mips)", img.desc.width, img.desc.height, img.mips));
             }
             let depth = img.depth;
@@ -497,7 +495,7 @@ impl VulkanBackend {
                     return Exit::Final("the device cannot store to the view's format, or the image was made without storage usage (noted in uav_key)");
                 };
                 let ta = crate::tick::Tick::now();
-                let made = self.view_for(key, depth, srv);
+                let made = self.view_for(key, depth);
                 self.pf("be:   view_for (vkCreateImageView on a miss)", ta);
                 made
             }
@@ -516,7 +514,7 @@ impl VulkanBackend {
                 self.texback_slot(index, (!srv).then_some(resource));
                 // An image made while earlier batches may still run shows only once they ran
                 // (devlost-3, `hold_new`; victory-gpu show_new_later): null until then.
-                if self.hold_new(v.addr, index, im) {
+                if self.hold_new(addr, index, im) {
                     self.pf_count("be:   hold_new held a new image's slot (count only)");
                     return Exit::Own("hold_new: uncached there, written again once the GPU passed the batches sent before the image (arena.later)");
                 }
@@ -539,7 +537,7 @@ impl VulkanBackend {
         }
     };
         let exit = body();
-        self.slot_exit(v.addr, exit);
+        self.slot_exit(addr, exit);
         self.stride_zeros_owed();
     }
 
@@ -574,10 +572,10 @@ impl VulkanBackend {
             After::Keep | After::Other => {}
         }
         // Whatever retry the slot owed is over: it is written, or its words changed.
-        if let Some(tries) = self.slot_retry_done(addr) {
-            if exit == Exit::Written {
-                self.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
-            }
+        if let Some(tries) = self.slot_retry_done(addr)
+            && exit == Exit::Written
+        {
+            self.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
         }
     }
 
@@ -625,13 +623,13 @@ impl VulkanBackend {
     /// Slot `index` shows `new` now (None: no evictable image).
     pub(crate) fn slot_set(&mut self, index: u32, new: Option<u64>) {
         let old = self.slot_img.get_mut(index as usize).map_or(0, std::mem::take);
-        if old != 0 {
-            if let Some(n) = self.naming.get_mut(&old) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    self.naming.remove(&old);
-                    self.unnamed.insert(old, (std::time::Instant::now(), self.frame_no));
-                }
+        if old != 0
+            && let Some(n) = self.naming.get_mut(&old)
+        {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.naming.remove(&old);
+                self.unnamed.insert(old, (std::time::Instant::now(), self.frame_no));
             }
         }
         if let Some(id) = new {
@@ -732,7 +730,9 @@ mod tests {
         // structure-view exits (shader and placed shader view of dimension 11): `Exit::Written`, the
         // slot shows all such a view has to show (a null descriptor; its address is in the tables).
         // 32 with vram-3's: a copy let go because its source went, whose memory is not back (`Exit::Retry`).
-        assert_eq!(returns, 32, "write_slot's returns changed: name the new exit and update this count");
+        // 33 with the resource-0 image view: the title's null resource is a null descriptor, like
+        // its buffer view (`Exit::Final`), not an unfilled 1x1 image.
+        assert_eq!(returns, 33, "write_slot's returns changed: name the new exit and update this count");
         assert_eq!(body.matches("Exit::Retry").count(), 10, "the exits tried again");
     }
 }

@@ -115,19 +115,19 @@ fn seed(store: &Path, dirs: &[String]) -> Result<(), String> {
             if in_containers {
                 if let Some((st, h)) = container_name(&fname) {
                     seen_files += 1;
-                    if !stage_of.contains_key(h) {
-                        if let Ok(code) = std::fs::read(e.path()) {
-                            let n = code.len();
-                            out.add(Write::Container { stage: st.to_owned(), hash: h.to_owned(), code: Arc::new(code) }, n)?;
-                            stage_of.insert(h.to_owned(), st.to_owned());
-                            added += 1;
-                        }
+                    if !stage_of.contains_key(h)
+                        && let Ok(code) = std::fs::read(e.path())
+                    {
+                        let n = code.len();
+                        out.add(Write::Container { stage: st.to_owned(), hash: h.to_owned(), code: Arc::new(code) }, n)?;
+                        stage_of.insert(h.to_owned(), st.to_owned());
+                        added += 1;
                     }
                 }
-            } else if in_cache {
-                if let Some(h) = fname.strip_suffix(".meta.json").filter(|h| h.len() == 32) {
-                    translated.insert(h.to_owned());
-                }
+            } else if in_cache
+                && let Some(h) = fname.strip_suffix(".meta.json").filter(|h| h.len() == 32)
+            {
+                translated.insert(h.to_owned());
             }
         }
     }

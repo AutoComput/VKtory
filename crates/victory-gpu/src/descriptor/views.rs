@@ -164,7 +164,7 @@ impl Views {
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(windows)]
         live_shape(at, &shape);
         Some(at)
     }
@@ -206,7 +206,7 @@ impl Views {
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
-                #[cfg(all(windows, feature = "diagnostics"))]
+                #[cfg(windows)]
                 live_entry(i, self.list[i as usize].1, &view);
                 self.index.insert(view, i);
                 i

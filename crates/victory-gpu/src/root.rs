@@ -185,7 +185,7 @@ pub(crate) extern "system" fn create(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     let _creation = crate::record::creation!(crate::record::Entry::CreateRoot, _this, out, _nodes, crate::record::Bytes(blob, size), crate::record::Bytes::of(iid, 1));
     if blob.is_null() || size == 0 {
         return E_INVALIDARG;

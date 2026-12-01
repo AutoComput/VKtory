@@ -11,9 +11,8 @@
 //! The formats in the middle are the PE side's host formats: victory-gpu `pc_format` (D16S8,
 //! 118-120, becomes D24S8, 45-47) and `target_format` (86/115 -> 28, 67 -> 10 on a host that
 //! cannot render to them). vkback makes its images in the title's formats, so `rt_formats` and
-//! `depth_format` are the title's own and the host ones are kept apart (`host_rt_formats`,
-//! `host_depth_format`). Older recordings: without the depth bounds flag it reads as `false`;
-//! without the title's formats the host ones stand for both.
+//! `depth_format` are the title's own; the host ones are not kept. Older recordings: without the
+//! depth bounds flag it reads as `false`; without the title's formats the host ones stand in.
 
 use crate::rd::*;
 
@@ -80,9 +79,6 @@ pub struct GraphicsState {
     pub rt_count: u32,
     /// The title's own depth format (the host one in recordings that lack it).
     pub depth_format: u32,
-    /// The formats the PE side's host pipeline names (`pc_format`, `target_format` stand-ins).
-    pub host_rt_formats: [u32; 8],
-    pub host_depth_format: u32,
     pub samples: u32,
     pub sample_quality: u32,
 }
@@ -238,8 +234,6 @@ impl GraphicsState {
             rt_formats,
             rt_count: tail.fixed.targets.count,
             depth_format,
-            host_rt_formats: tail.fixed.targets.formats,
-            host_depth_format: tail.fixed.depth_format,
             samples: tail.fixed.samples[0],
             sample_quality: tail.fixed.samples[1],
         })
@@ -274,7 +268,7 @@ mod tests {
         let b = blob();
         let g = GraphicsState::parse(&b).unwrap();
         assert_eq!((g.rt_count, g.rt_formats[..2].to_vec(), g.depth_format), (2, vec![86, 10], 118));
-        assert_eq!((g.host_rt_formats[0], g.host_depth_format, g.topology, g.samples), (28, 45, 3, 1));
+        assert_eq!((g.topology, g.samples), (3, 1));
         assert!(g.depth_bounds);
         // Before the title's formats were sent: the host ones stand for both.
         let old = GraphicsState::parse(&b[..b.len() - 40]).unwrap();
@@ -283,7 +277,7 @@ mod tests {
         // Before the depth bounds flag.
         let older = GraphicsState::parse(&b[..b.len() - 44]).unwrap();
         assert!(!older.depth_bounds);
-        assert_eq!(older.rt_formats, older.host_rt_formats);
+        assert_eq!((older.rt_formats[0], older.depth_format), (28, 45));
         assert!(GraphicsState::parse(&b[..b.len() - 2]).is_none(), "a torn tail");
     }
 }

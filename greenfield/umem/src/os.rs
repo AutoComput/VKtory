@@ -116,8 +116,18 @@ mod imp {
     }
 
     pub unsafe fn close(fd: Fd) {
-        libc::close(fd);
+        // SAFETY: the caller owns `fd`.
+        unsafe { libc::close(fd) };
     }
+
+    /// Ends the process at once with a failure status: no exit handlers, no unwinding.
+    pub fn exit_failure() -> ! {
+        // SAFETY: `_exit` only ends the process.
+        unsafe { libc::_exit(EXIT_FAILURE) }
+    }
+
+    /// The status [`exit_failure`] ends the process with.
+    pub const EXIT_FAILURE: i32 = libc::EXIT_FAILURE;
 
     /// Runs `f` on `len` bytes of the chunk from `off` (a temporary read-only view); false when
     /// they could not be mapped.
@@ -315,11 +325,23 @@ umem fault passed on: {} {at:#x} ours {ours} state {:#x} protect {:#x} type {:#x
     }
 
     /// Unmaps the home view and closes the section (its pages go when the last view does).
+    /// Ends the process at once with a failure status: no exit handlers, no unwinding.
+    pub fn exit_failure() -> ! {
+        // SAFETY: ends this process; the call does not come back.
+        unsafe { windows_sys::Win32::System::Threading::TerminateProcess(GetCurrentProcess(), EXIT_FAILURE as u32) };
+        std::process::abort()
+    }
+
+    /// The status [`exit_failure`] ends the process with.
+    pub const EXIT_FAILURE: i32 = 1;
+
     pub unsafe fn close(fd: Fd) {
         if let Some((home, _)) = os().homes.remove(&fd) {
-            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: home as *mut c_void });
+            // SAFETY: `home` is the home view of `fd`, mapped by this module and unmapped once here.
+            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: home as *mut c_void }) };
         }
-        CloseHandle(fd as HANDLE);
+        // SAFETY: the caller owns `fd` and does not use it again.
+        unsafe { CloseHandle(fd as HANDLE) };
     }
 
     /// Runs `f` on `len` bytes of the chunk from `off` (through its home view).
@@ -354,7 +376,8 @@ umem fault passed on: {} {at:#x} ours {ours} state {:#x} protect {:#x} type {:#x
     }
 
     unsafe fn placeholder(at: usize, len: usize) -> bool {
-        !VirtualAlloc2(GetCurrentProcess(), at as *const c_void, len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0).is_null()
+        // SAFETY: reserves address space as a placeholder; nothing that exists is touched.
+        unsafe { !VirtualAlloc2(GetCurrentProcess(), at as *const c_void, len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0).is_null() }
     }
 
     /// Makes `[at, at + len)` (none of it a view of ours any more) placeholders: free space is
@@ -372,7 +395,8 @@ umem fault passed on: {} {at:#x} ours {ours} state {:#x} protect {:#x} type {:#x
             }
             let (lo, hi) = (p, re.min(end));
             if m.State == MEM_FREE {
-                if !placeholder(lo, hi - lo) {
+                // SAFETY: the caller owns the range, and it is free.
+                if !unsafe { placeholder(lo, hi - lo) } {
                     return Err(fail("reserving free space as a placeholder", lo, hi - lo));
                 }
             } else if m.Type != MEM_PRIVATE {
@@ -384,7 +408,8 @@ umem fault passed on: {} {at:#x} ours {ours} state {:#x} protect {:#x} type {:#x
                     // A placeholder that reaches past the range: cut our part out (fails on a plain
                     // reservation, which cannot be shared with a view).
                     let (a, b) = (base.max(at), aend.min(end));
-                    if VirtualFree(a as *mut c_void, b - a, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) == 0 {
+                    // SAFETY: `[a, b)` is a placeholder inside the caller's range; the split keeps it reserved.
+                    if unsafe { VirtualFree(a as *mut c_void, b - a, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) } == 0 {
                         return Err(fail("splitting a placeholder (a plain reservation reaching out of the range?)", a, b - a));
                     }
                     p = b;
@@ -400,11 +425,14 @@ umem fault passed on: {} {at:#x} ours {ours} state {:#x} protect {:#x} type {:#x
                 // A commit that replaced a placeholder goes back to it; a plain commit is released
                 // and its range reserved again.
                 let committed = m.State == MEM_COMMIT;
-                if VirtualFree(base as *mut c_void, aend - base, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) == 0 && committed {
-                    if VirtualFree(base as *mut c_void, 0, MEM_RELEASE) == 0 {
+                // SAFETY: the allocation lies wholly in the caller's range, so it is the caller's to release.
+                if unsafe { VirtualFree(base as *mut c_void, aend - base, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) } == 0 && committed {
+                    // SAFETY: as above.
+                    if unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) } == 0 {
                         return Err(fail("releasing the caller's allocation", base, aend - base));
                     }
-                    if !placeholder(base, aend - base) {
+                    // SAFETY: the range was just released, so it is free.
+                    if !unsafe { placeholder(base, aend - base) } {
                         return Err(fail("reserving the released range as a placeholder", base, aend - base));
                     }
                 }
@@ -414,7 +442,8 @@ umem fault passed on: {} {at:#x} ours {ours} state {:#x} protect {:#x} type {:#x
             p = hi;
         }
         // One placeholder (fails harmlessly when it is one already).
-        VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
+        // SAFETY: the range is placeholders the caller owns; coalescing leaves them reserved.
+        unsafe { VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) };
         Ok(())
     }
 
@@ -430,15 +459,18 @@ umem fault passed on: {} {at:#x} ours {ours} state {:#x} protect {:#x} type {:#x
         while p < end {
             let hi = ((p / piece + 1) * piece).min(end);
             // Cut the piece out (fails harmlessly when it is the whole placeholder).
-            VirtualFree(p as *mut c_void, hi - p, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-            let v = MapViewOfFile3(fd as HANDLE, GetCurrentProcess(), p as *const c_void, off + (p - at) as u64, hi - p, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0);
+            // SAFETY: `[p, hi)` lies in the placeholder covering the range, and `fd` is a section handle.
+            unsafe { VirtualFree(p as *mut c_void, hi - p, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+            // SAFETY: as above; the view replaces the placeholder piece.
+            let v = unsafe { MapViewOfFile3(fd as HANDLE, GetCurrentProcess(), p as *const c_void, off + (p - at) as u64, hi - p, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0) };
             if v.Value as usize != p {
                 return Err(fail("MapViewOfFile3 over a placeholder", p, hi - p));
             }
             // A view's protection can be lowered and raised again only up to what it was mapped
             // with, so every view is mapped read-write and then given its own.
             let mut old = 0;
-            if prot != PAGE_READWRITE && VirtualProtect(p as *const c_void, hi - p, prot, &mut old) == 0 {
+            // SAFETY: `[p, hi)` is the view just mapped.
+            if prot != PAGE_READWRITE && unsafe { VirtualProtect(p as *const c_void, hi - p, prot, &mut old) } == 0 {
                 return Err(fail("VirtualProtect of a new view", p, hi - p));
             }
             o.views.insert(p, View { len: hi - p, fd, off: off + (p - at) as u64, prot });
@@ -515,47 +547,56 @@ umem fault passed on: {} {at:#x} ours {ours} state {:#x} protect {:#x} type {:#x
         let mut result = Ok(());
         for s in over {
             o.views.remove(&s);
-            if UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: s as *mut c_void }, MEM_PRESERVE_PLACEHOLDER) == 0 {
+            // SAFETY: `s` is the start of one of our views; it goes back to a placeholder.
+            if unsafe { UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: s as *mut c_void }, MEM_PRESERVE_PLACEHOLDER) } == 0 {
                 result = Err(fail("UnmapViewOfFile2", s, 0));
             }
         }
         for (s, l, fd, off, prot) in rest {
-            if let Err(e) = map_exact(&mut o, s, l, fd, off, prot, piece) {
+            // SAFETY: `[s, s + l)` was just returned to placeholders.
+            if let Err(e) = unsafe { map_exact(&mut o, s, l, fd, off, prot, piece) } {
                 result = Err(e);
             }
         }
         for (s, l, prot) in guards {
             let mut old = 0;
-            VirtualProtect(s as *const c_void, l, prot, &mut old);
+            // SAFETY: `[s, s + l)` is a range of our views.
+            unsafe { VirtualProtect(s as *const c_void, l, prot, &mut old) };
         }
         BUSY[1].store(0, SeqCst);
         BUSY[0].store(0, SeqCst);
         result?;
-        clear(at, len)?;
+        // SAFETY: the views in the range are unmapped above; the caller owns the range.
+        unsafe { clear(at, len) }?;
         if let Some((fd, off, prot)) = new {
-            map_exact(&mut o, at, len, fd, off, prot, piece)?;
+            // SAFETY: the range was just made placeholders.
+            unsafe { map_exact(&mut o, at, len, fd, off, prot, piece) }?;
         }
         Ok(())
     }
 
     pub unsafe fn map_fd(fd: Fd, off: u64, len: u64, at: usize, prot: ProtBits) -> io::Result<()> {
-        replace(at, len as usize, Some((fd, off, prot)), PIECE)
+        // SAFETY: the caller's contract for `map_fd` is `replace`'s.
+        unsafe { replace(at, len as usize, Some((fd, off, prot)), PIECE) }
     }
 
     /// [`map_fd`] for pages that are replaced one at a time later (a page pool's views).
     pub unsafe fn map_fd_paged(fd: Fd, off: u64, len: u64, at: usize, prot: ProtBits) -> io::Result<()> {
-        replace(at, len as usize, Some((fd, off, prot)), PAGE_PIECE)
+        // SAFETY: the caller's contract for `map_fd_paged` is `replace`'s.
+        unsafe { replace(at, len as usize, Some((fd, off, prot)), PAGE_PIECE) }
     }
 
     /// Makes `[at, at + len)` ready for views: one placeholder, whatever was there (the caller's
     /// whole allocation, views of ours). Views over parts of it can follow.
     pub unsafe fn prepare(at: usize, len: usize) -> io::Result<()> {
-        replace(at, len, None, PIECE)
+        // SAFETY: the caller's contract for `prepare` is `replace`'s.
+        unsafe { replace(at, len, None, PIECE) }
     }
 
     /// Replace `[at, at+len)` by an inaccessible reservation (one placeholder).
     pub unsafe fn map_none(at: usize, len: u64) {
-        if let Err(e) = replace(at, len as usize, None, PIECE) {
+        // SAFETY: the caller's contract for `map_none` is `replace`'s.
+        if let Err(e) = unsafe { replace(at, len as usize, None, PIECE) } {
             crate::warn(&format!("umem: ERROR unmapping {at:#x}+{len:#x}: {e}"));
         }
     }
@@ -582,7 +623,8 @@ umem fault passed on: {} {at:#x} ours {ours} state {:#x} protect {:#x} type {:#x
             let v = o.views.get_mut(&s).unwrap();
             let (a, b) = (s.max(at), (s + v.len).min(end));
             let mut old = 0;
-            if VirtualProtect(a as *const c_void, b - a, prot, &mut old) == 0 {
+            // SAFETY: `[a, b)` lies in one of our views.
+            if unsafe { VirtualProtect(a as *const c_void, b - a, prot, &mut old) } == 0 {
                 return Err(fail("VirtualProtect", a, b - a));
             }
             if a == s && b == s + v.len {

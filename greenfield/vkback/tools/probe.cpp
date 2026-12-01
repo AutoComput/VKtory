@@ -19,7 +19,7 @@
 
 // Descriptor-heap layout (identical bindings would be used by a VK_EXT_descriptor_buffer / descriptor_heap backend).
 enum : unsigned {
-	SET_RES = 0, B_SAMPLED = 0, B_STORAGE_IMG = 1, B_UTB = 2, B_STB = 3, B_SSBO_RO = 4, B_SSBO_RW = 5, B_UBO = 6, B_RTAS = 7,
+	SET_RES = 0, B_SAMPLED = 0, B_STORAGE_IMG = 1, B_UTB = 2, B_STB = 3, B_SSBO_RO = 4, B_SSBO_RW = 5, B_UBO = 6,
 	SET_SAMPLER = 1,   // binding 0: sampler heap
 	SET_STATIC = 2,    // binding n: static sampler s<n> (space 0)
 	SET_META = 3,      // 0: raw heap view (RO SSBO), 1: heap size UBO
@@ -81,7 +81,11 @@ static dxil_spv_bool srv_cb(void *u, const dxil_spv_d3d_binding *b, dxil_spv_srv
 	case DXIL_SPV_RESOURCE_KIND_TYPED_BUFFER:
 		heap_bind(&v, SET_RES, B_UTB, DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_TEXEL_BUFFER); break;
 	case DXIL_SPV_RESOURCE_KIND_RT_ACCELERATION_STRUCTURE:
-		heap_bind(&v, SET_RES, B_RTAS, DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY); break;
+		// Set 0 declares bindings 0-6 only; a heap RTAS handle would name a binding the pipeline
+		// layout lacks. No translated program uses one today (the title walks its BVH as buffers
+		// and structure views are nulled). Fail loudly instead of emitting an invalid binding
+		// (rule 32, issue #71); this also keeps the table complete for the one-array port (#57).
+		fail(c, "heap RTAS (no binding)", b); break;
 	default: heap_bind(&v, SET_RES, B_SAMPLED, DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY); break;
 	}
 	return DXIL_SPV_TRUE;

@@ -4,13 +4,10 @@
 use ash::vk;
 use std::collections::BTreeMap;
 
-/// Size of one block; images larger than a quarter of it get memory of their own. 256 MiB;
-/// `VKB_ARENA_BLOCK_MB` sets it (stress toggle, owner devlost-3: small blocks make many fresh
-/// allocations mid-world, the moment the 2026-11-27 device losses followed (devlost-3.md); removed
-/// once six stressed runs of the fresh-block rule ran clean and it merged).
+/// Size of one block; images larger than a quarter of it get memory of their own. 256 MiB.
+/// The stress toggle for smaller blocks (devlost-3) is gone after the fresh-block rule ran clean.
 pub fn block() -> u64 {
-    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *B.get_or_init(|| crate::envc!("VKB_ARENA_BLOCK_MB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&m| m >= 4).unwrap_or(256) << 20)
+    256 << 20
 }
 
 struct Block {
@@ -31,14 +28,14 @@ impl Block {
     }
 }
 
-/// Free range lengths counted per block (`Block::sizes`): every image's memory asked for the largest free
-/// range of every block (`Arena::alloc`'s "next block" check) by scanning all their free ranges, and the
-/// first fit scanned blocks that could not hold it: 13 us of an image's 44 us in the boat cutscenes'
-/// stream-in, ~800 ms per 45 s on the renderer (image-create m1). Now each block counts its free ranges by
-/// length (largest in O(log n)) and the first fit skips blocks whose largest range is too short. The
-/// placement is the same first fit by address (victory-gpu pool.rs `Ranges::take`). It was the A/B switch
-/// `VKB_ARENA_SIZES`, removed in the merge (rule 28; image-create ABBA: arena + bind 180-222 against
-/// 927-970 ms per 45 s of stream-in, learnings image-create.md).
+// Free range lengths counted per block (`Block::sizes`): every image's memory asked for the largest free
+// range of every block (`Arena::alloc`'s "next block" check) by scanning all their free ranges, and the
+// first fit scanned blocks that could not hold it: 13 us of an image's 44 us in the boat cutscenes'
+// stream-in, ~800 ms per 45 s on the renderer (image-create m1). Now each block counts its free ranges by
+// length (largest in O(log n)) and the first fit skips blocks whose largest range is too short. The
+// placement is the same first fit by address (victory-gpu pool.rs `Ranges::take`). It was the A/B switch
+// `VKB_ARENA_SIZES`, removed in the merge (rule 28; image-create ABBA: arena + bind 180-222 against
+// 927-970 ms per 45 s of stream-in, learnings image-create.md).
 
 /// Free ranges by offset and their lengths counted (`Block::sizes`), kept together.
 fn size_add(sizes: &mut Option<&mut BTreeMap<u64, u32>>, len: u64) {
@@ -187,12 +184,12 @@ pub fn give(free: &mut BTreeMap<u64, u64>, off: u64, size: u64) {
 /// `give`, with the lengths counted in `sizes` when given.
 pub fn give_counted(free: &mut BTreeMap<u64, u64>, sizes: &mut Option<&mut BTreeMap<u64, u32>>, off: u64, size: u64) {
     let (mut s, mut l) = (off, size);
-    if let Some((&ps, &pl)) = free.range(..s).next_back() {
-        if ps + pl == s {
-            free.remove(&ps);
-            size_sub(sizes, pl);
-            (s, l) = (ps, pl + l);
-        }
+    if let Some((&ps, &pl)) = free.range(..s).next_back()
+        && ps + pl == s
+    {
+        free.remove(&ps);
+        size_sub(sizes, pl);
+        (s, l) = (ps, pl + l);
     }
     if let Some(nl) = free.remove(&(off + size)) {
         size_sub(sizes, nl);

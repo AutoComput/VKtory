@@ -44,14 +44,14 @@ pub(crate) extern "system" fn allocate_upload(this: This, size: u64, alignment: 
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
     // The call goes to vkback with the address.
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     crate::record::upload_given(this as *const (), size, alignment, at as u64);
     at
 }
 
 /// vkback standalone: `queue` runs these lists. Their upload blocks wait for its next signal
 /// once the lists are reset ([`reset`]).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn uploads_run_by(queue: This, lists: &[This]) {
     for &l in lists.iter().filter(|l| !l.is_null()) {
         // SAFETY: the title passes our lists.
@@ -64,11 +64,11 @@ pub(super) fn reset(this: This) {
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    #[cfg_attr(not(all(windows, feature = "diagnostics")), allow(unused_mut))]
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut gone = std::mem::take(&mut *uploads.lock().unwrap_or_else(|e| e.into_inner()));
     // vkback standalone runs the list behind the title's calls: the card may not have read the
     // blocks yet. They wait for the next signal of the queue that ran the list.
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     {
         // SAFETY: as above.
         let queue = unsafe { &(*this.cast::<List>()).upload_queue }.swap(0, std::sync::atomic::Ordering::Relaxed);

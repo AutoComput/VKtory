@@ -103,6 +103,7 @@ impl Decoder {
     fn event(&mut self, kind: u8, seq: u64, payload: &[u8], at: Range<usize>, items: &mut Vec<Item>, counts: &mut [u64; 4]) {
         counts[0] += 1;
         if kind == vicrec::event::SLOTS {
+            self.pending.reserve(payload.len() / 20);
             for c in payload.chunks_exact(20) {
                 let w = |i: usize| u32::from_le_bytes(c[8 + i * 4..12 + i * 4].try_into().unwrap());
                 self.pending.push(SlotRead { addr: u64::from_le_bytes(c[..8].try_into().unwrap()), words: [w(0), w(1), w(2)] });
