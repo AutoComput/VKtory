@@ -280,6 +280,9 @@ impl crate::VulkanBackend {
 
     /// `why`: an index into `Policy::WHY` (the line's counts).
     pub(crate) fn vc_gpu_writes(&mut self, addr: u64, len: u64, why: usize) {
+        if study() && why == 1 {
+            return self.vc_reads(addr, len);
+        }
         let gone = self.vc.gpu_writes(addr, len, why);
         if let (false, Some(t)) = (gone.is_empty(), self.tm.as_ref()) {
             t.m.shadow_demote(&gone);
@@ -289,7 +292,7 @@ impl crate::VulkanBackend {
     /// A resource of the title's at `addr`: a buffer the GPU does not write is read by it; what it
     /// may write (render target, depth, unordered access) never gets a copy.
     pub(crate) fn vc_resource(&mut self, addr: u64, size: u64, buffer: bool, flags: u32) {
-        if flags & 7 != 0 && !(study() && buffer) {
+        if flags & 7 != 0 && !study() {
             self.vc_gpu_writes(addr, size, if buffer { 4 } else { 5 });
         } else if buffer {
             self.vc_reads(addr, size);
