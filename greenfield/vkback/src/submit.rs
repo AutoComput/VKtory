@@ -6,6 +6,13 @@ use crate::dev::{self, Buf};
 use crate::{lat, VulkanBackend, LAT_QUERIES};
 use ash::vk;
 
+/// Every retirement serial equal to `from` becomes `to`.
+pub(crate) fn defer_serials<'a>(serials: impl IntoIterator<Item = &'a mut u64>, from: u64, to: u64) {
+    for s in serials.into_iter().filter(|s| **s == from) {
+        *s = to;
+    }
+}
+
 /// What the submission thread is handed, in queue order.
 pub(crate) enum Job {
     /// Command buffers, signalling the timeline at the serial (merged with the batches next to them).
@@ -95,6 +102,26 @@ impl VulkanBackend {
         }
     }
 
+    /// `flush_setup` took serial `taken` for the setup work alone while command lists stay recorded
+    /// and unsubmitted (`cb` open, `ended`): those lists go out with `taken + 1` at the earliest, so
+    /// what was retired while they were recorded (tagged `serial + 1`, which is `taken` now) waits
+    /// for `taken + 1`. Freed once the timeline passed `taken`, the lists still to be submitted would
+    /// name destroyed images and views and read freed memory (NVIDIA loses the device on it).
+    /// The setup job's own temps are pushed after this and keep `taken`.
+    fn defer_unsubmitted_retirements(&mut self, taken: u64) {
+        if self.cb.is_none() && self.ended.is_empty() {
+            return;
+        }
+        let next = taken + 1;
+        defer_serials(self.retired.iter_mut().map(|r| &mut r.0), taken, next);
+        defer_serials(self.inflight_temps.iter_mut().map(|t| &mut t.0), taken, next);
+        self.exact.defer_serial(taken, next);
+        if let Some(m) = &self.d.keep {
+            // `bump_serial` reserved `next` already.
+            m.defer_reader_buried(taken, next);
+        }
+    }
+
     /// Live: submits the setup work now (no wait), ordered on the timeline like a batch. With the
     /// submission thread it goes there, behind what it holds, as `submit`'s batches do (vkd3d-proton
     /// sends every submission through its queue's worker, `d3d12_command_queue_submission_worker_main`):
@@ -107,6 +134,7 @@ impl VulkanBackend {
         let Some((cbs, temps)) = taken else { return };
         if self.submitter.is_some() && self.batch {
             self.bump_serial();
+            self.defer_unsubmitted_retirements(self.serial);
             // A taped fill buffer goes to the recording threads now (as `submit`'s lists).
             let tapes = self.vk.take(&cbs, self.serial, self.timeline);
             self.vk.pending.borrow_mut().extend(tapes);
@@ -128,6 +156,7 @@ impl VulkanBackend {
         self.drain_submits();
         self.pf("wait: setup flush drains the submission thread", t0);
         self.bump_serial();
+        self.defer_unsubmitted_retirements(self.serial);
         // (Never taped here: `take_setup` tapes only with the submission thread.)
         let t0 = crate::tick::Tick::now();
         let r = self.d.submit(&cbs, Some((self.timeline, self.serial)), vk::Fence::null());
@@ -360,5 +389,26 @@ impl VulkanBackend {
                 self.held_failed.set(true);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::defer_serials;
+
+    #[test]
+    fn a_setup_flush_defers_only_the_serial_it_took() {
+        // Retired while the lists were recorded: tagged 10; a setup flush takes 10, then pushes its
+        // own temps at 10. A second flush before the lists go takes 11.
+        let mut retired = vec![(9u64, "older"), (10, "list image")];
+        let mut temps = vec![(9u64, "older temp"), (10, "list temp")];
+        defer_serials(retired.iter_mut().map(|r| &mut r.0), 10, 11);
+        defer_serials(temps.iter_mut().map(|t| &mut t.0), 10, 11);
+        temps.push((10, "setup 10"));
+        defer_serials(retired.iter_mut().map(|r| &mut r.0), 11, 12);
+        defer_serials(temps.iter_mut().map(|t| &mut t.0), 11, 12);
+        temps.push((11, "setup 11"));
+        assert_eq!(retired, vec![(9, "older"), (12, "list image")]);
+        assert_eq!(temps, vec![(9, "older temp"), (12, "list temp"), (10, "setup 10"), (11, "setup 11")]);
     }
 }

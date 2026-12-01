@@ -170,6 +170,11 @@ impl Homes {
         }
     }
 
+    /// Homes let go at serial `from` wait for `to` instead (`VulkanBackend::defer_unsubmitted_retirements`).
+    pub(crate) fn defer_serial(&mut self, from: u64, to: u64) {
+        crate::submit::defer_serials(self.later.iter_mut().map(|l| &mut l.0), from, to);
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
