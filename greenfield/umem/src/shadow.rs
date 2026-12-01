@@ -299,6 +299,25 @@ impl Memory {
         (before - st.shadow.blocks.len()) as u64
     }
 
+    /// Of the 64 KiB blocks of title addresses that `[start, start + len)` touches and that a window
+    /// shows: how many show a VRAM copy now, and how many there are (the rest show the chunk's own
+    /// memory). Read only (vkback's `VKB_OP_MEM` listing).
+    pub fn shadow_count(&self, start: usize, len: u64) -> (u64, u64) {
+        let st = self.lock_state();
+        let (mut copied, mut blocks) = (0u64, 0u64);
+        let mut a = (start as u64 / BLOCK * BLOCK) as usize;
+        while (a as u64) < start as u64 + len.max(1) {
+            let key = st.maps.range(..=a).next_back().filter(|(&ms, m)| a < ms + m.len as usize)
+                .map(|(&ms, m)| (m.chunk, (m.chunk_off + (a - ms) as u64) / BLOCK * BLOCK));
+            if let Some(key) = key {
+                blocks += 1;
+                if st.shadow.blocks.get(&key).is_some_and(|e| e.at.contains(&a)) { copied += 1; }
+            }
+            a += BLOCK as usize;
+        }
+        (copied, blocks)
+    }
+
     /// The CPU wrote the blocks the title ranges `ranges` touch, through any of their addresses: the
     /// copies those blocks have are made equal to the host pages again. The call returns once they
     /// are, so GPU work submitted after it reads what the host pages held when it was made. A write

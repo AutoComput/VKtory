@@ -198,6 +198,10 @@ impl Live {
         if let Some(l) = self.be.past_report(self.stats.presents) {
             (self.log)(&l);
         }
+        // `VKB_OP_MEM` (opmem.rs): the title memory the listed ops reach, and where umem shows it from.
+        for l in crate::opmem::at_present(self.stats.presents) {
+            (self.log)(&l);
+        }
         // `<shot>.probe`: one frame's pixel history (pixprobe.rs), in per-op mode.
         if (tr & crate::triggers::PROBE != 0 || self.be.probe.is_some()) && let Some(base) = crate::envc!("VKB_LIVE_SHOT").ok().map(std::ffi::OsStr::new).map(std::path::PathBuf::from) {
             match self.be.probe_at_present(&base, &mut |l| (self.log)(l)) {

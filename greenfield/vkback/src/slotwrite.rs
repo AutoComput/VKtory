@@ -612,6 +612,7 @@ impl VulkanBackend {
     /// unaligned view, stride table entries).
     pub(crate) fn slot_reset(&mut self, index: u32) {
         let oob = u64::from(index) >= SLOT_STRIDES_COUNT;
+        if crate::opmem::on() { crate::opmem::forget(index); }
         let prev = self.slot_flags.take_bits(index, slotcache::FLAG_HOOK | slotcache::FLAG_IMAGE | slotcache::FLAG_BUFFER);
         if (prev & slotcache::FLAG_HOOK) != 0 || oob {
             self.twin_slots.remove(&index);

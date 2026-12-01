@@ -34,12 +34,22 @@ enum St {
     Hot(u8),
 }
 
+/// A block as the policy sees it ([`Policy::seen`]); `Wet` with an index into `Policy::WHY`.
+#[derive(Clone, Copy)]
+pub(crate) enum Seen {
+    Copied,
+    Watching,
+    Hot,
+    Wet(usize),
+    Unknown,
+}
+
 #[derive(Default)]
 pub(crate) struct Policy {
     /// By block number (title address / 64 KiB).
     blocks: HashMap<u64, St>,
-    /// Blocks the GPU writes.
-    wet: HashSet<u64>,
+    /// Blocks the GPU writes, with what first wrote them (`WHY`).
+    wet: HashMap<u64, u8>,
     /// Watching blocks in the order their guards were asked for.
     due: VecDeque<(Instant, u64)>,
     retry: BTreeSet<(Instant, u64)>,
@@ -88,7 +98,20 @@ fn blocks_of(addr: u64, len: u64) -> std::ops::Range<u64> {
 }
 
 impl Policy {
-    const WHY: [&'static str; 6] = ["unordered views", "copies", "readbacks, queries, labels", "textures in place", "buffers made for unordered access", "textures the GPU writes"];
+    pub(crate) const WHY: [&'static str; 6] = ["unordered views", "copies", "readbacks, queries, labels", "textures in place", "buffers made for unordered access", "textures the GPU writes"];
+
+    /// What the policy holds for block `b` (title address / 64 KiB), for `VKB_OP_MEM` (opmem.rs).
+    pub(crate) fn seen(&self, b: u64) -> Seen {
+        if let Some(&why) = self.wet.get(&b) {
+            return Seen::Wet(why as usize);
+        }
+        match self.blocks.get(&b) {
+            Some(St::Watching(..)) => Seen::Watching,
+            Some(St::Copied(_)) => Seen::Copied,
+            Some(St::Hot(_)) => Seen::Hot,
+            None => Seen::Unknown,
+        }
+    }
 
     fn watch(&mut self, b: u64, heat: u8, now: Instant, backing: &dyn Fn(u64) -> Option<(u64, u64)>) {
         self.blocks.insert(b, St::Watching(now, heat));
@@ -109,7 +132,7 @@ impl Policy {
         }
         let now = Instant::now();
         for b in blocks_of(addr, len) {
-            if !self.wet.contains(&b) && !self.blocks.contains_key(&b) {
+            if !self.wet.contains_key(&b) && !self.blocks.contains_key(&b) {
                 self.watch(b, 0, now, backing);
             }
         }
@@ -124,9 +147,10 @@ impl Policy {
             return gone;
         }
         for b in blocks_of(addr, len) {
-            if !self.wet.insert(b) {
+            if self.wet.contains_key(&b) {
                 continue;
             }
+            self.wet.insert(b, why as u8);
             self.wet_why[why] += 1;
             match self.blocks.remove(&b) {
                 Some(St::Copied(_)) => {

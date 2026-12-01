@@ -50,6 +50,7 @@ impl VulkanBackend {
     /// a null image view and address 0, so the programs walked title address 0.
     pub(crate) fn write_structure_view(&mut self, index: u32, slot_addr: u64, at: u64, words: &[u32]) {
         self.view_addr.insert(slot_addr, at);
+        if crate::opmem::on() { self.opmem_slot(index, 3, false, at, 0); }
         let st = self.strides.as_ref().map(|b| b.buf).filter(|_| u64::from(index) < SLOT_STRIDES_COUNT);
         if let Some(st) = st {
             // The entries `slot_reset` owed are these.
@@ -83,6 +84,7 @@ impl VulkanBackend {
             eprintln!("[cover] {} view slot {index} {addr:#x}+{len:#x} covers {c:#x} (pipeline {:#x})", if kind == 0 { "SRV" } else { "UAV" }, self.rec.cur_pipeline);
         }
         self.view_addr.insert(slot_addr, addr);
+        if crate::opmem::on() { self.opmem_slot(index, kind, cbv, addr, len); }
         if kind == 0 || crate::vramcopy::study() { self.vc_reads(addr, len) } else { self.vc_gpu_writes(addr, len, 0) }
         // The stride table first: a slot that ends up null below must not keep the previous view's
         // entry (vk18: a null CBV kept 0x80000008, sending its reads down the typed-buffer path).

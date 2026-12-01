@@ -34,6 +34,7 @@ pub mod present;
 pub mod hotkey;
 pub mod texwatch;
 mod vramcopy;
+mod opmem;
 mod msdebug;
 pub mod backoff;
 pub mod pipejob;
@@ -2298,6 +2299,7 @@ impl VulkanBackend {
     /// The push block the shader expects: root descriptor VAs, then user data.
     fn push_block(&mut self, stage: Stage, trs: &[Translated]) -> ([u32; 64], usize) {
         let (mut w, mut len) = ([0u32; 64], 0usize);
+        if opmem::on() { self.op_mem(stage, trs); }
         for tr in trs {
             self.push_one(stage, tr, &mut w);
             len = len.max(tr.push_base as usize + 2 * tr.roots.len() + tr.user_dwords as usize);
@@ -2918,7 +2920,6 @@ impl VulkanBackend {
             eprintln!("[watch] cbv views seen: {zero} all-zero, {nonzero} non-zero (first 64 bytes)");
             self.watch_save(words);
     }
-
 
     fn barrier_all(&self, cb: vk::CommandBuffer) {
         let b = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
@@ -3891,7 +3892,6 @@ impl Drop for VulkanBackend {
         }
     }
 }
-
 
 /// victory-gpu `sampler::console`: the console's 27-word sampler description as the D3D12 13-word one.
 fn console_sampler(words: &[u32; 27]) -> [u32; 13] {
