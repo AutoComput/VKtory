@@ -48,7 +48,7 @@ fn dwords(name: &str) -> Option<u8> {
 }
 
 /// A load by address in the shape a run takes: (address VGPR, offset, dwords, first result VGPR).
-fn plain_load(inst: &Inst) -> Option<(u8, i32, u8, u8)> {
+fn plain_load(inst: &Inst) -> Option<(u16, i32, u8, u16)> {
     let Fields::Flat {
         dst: Some(Operand::Vector { reg: dst, .. }),
         addr: Some(Operand::Vector { reg: addr, .. }),
@@ -107,7 +107,7 @@ impl<'a> Lower<'a> {
         let first = &insts[run[0]];
         let (areg, ..) = plain_load(first).ok_or("a global load")?;
         let word = |l: &mut Self, k: u8| -> Result<V, Why> {
-            let v = first.read(Reg::V(areg + k)).ok_or("a global address")?;
+            let v = first.read(Reg::V(areg + u16::from(k))).ok_or("a global address")?;
             l.i32_of(v)
         };
         let (lo, hi) = (word(self, 0)?, word(self, 1)?);
@@ -124,7 +124,7 @@ impl<'a> Lower<'a> {
             let inst = &insts[j];
             let (.., dst) = plain_load(inst).ok_or("a global load")?;
             for (k, x) in words.into_iter().enumerate() {
-                self.write(inst, Reg::V(dst + k as u8), x, guard);
+                self.write(inst, Reg::V(dst + k as u16), x, guard);
             }
         }
         Ok(())

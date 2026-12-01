@@ -397,6 +397,8 @@ struct Lower<'a> {
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
+    /// A folded program ([`with_folded`]): per IR block whether every lane runs it.
+    every_lane: Option<Vec<bool>>,
     /// The instruction being lowered may read a lane mask as a number under
     /// `local` (a bit count, a first set bit, `v_mbcnt`).
     local_ok: bool,
@@ -823,7 +825,7 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
                             // swap or a relative store keeps or moves old values: for those
                             // every register read from this one on counts.
                             let whole = name.starts_with("v_movrel") || name.starts_with("v_swap");
-                            let end = reg.saturating_add(dwords);
+                            let end = reg.saturating_add(u16::from(dwords));
                             let read: Vec<Value> = inst
                                 .reads
                                 .iter()
@@ -1316,6 +1318,19 @@ thread_local! {
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_folded`].
+    static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lowers a folded program (`crate::fold`): one host wave is one console wave, so a mask
+/// written in a block every lane runs is a ballot of every console lane's bit, whatever
+/// lanes it holds outside EXEC ([`Lower::mask_dword`]), and the module declares waves of
+/// 32 lanes, the only size whose lanes are the console's (two per host lane).
+pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
+    let was = FOLDED.replace(true);
+    let r = f();
+    FOLDED.set(was);
+    r
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -1864,7 +1879,9 @@ impl<'a> Lower<'a> {
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            if FOLDED.get() {
+                s.wave_size = Some(32);
+            } else if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
         }
@@ -2037,6 +2054,7 @@ impl<'a> Lower<'a> {
                 _ => Default::default(),
             },
             exchange,
+            every_lane: if FOLDED.get() { all_lane_blocks(x.st) } else { None },
             clane: None,
             pair: None,
             halves,
@@ -2237,7 +2255,7 @@ impl<'a> Lower<'a> {
                         .bin(c, if signed { Bin::AShr } else { Bin::LShr }, x, left)
                 }
             };
-            self.write(inst, Reg::V(reg + k as u8), x, guard);
+            self.write(inst, Reg::V(reg + k as u16), x, guard);
         }
         Ok(())
     }
@@ -3661,7 +3679,7 @@ impl<'a> Lower<'a> {
             }
         }
         let word = |l: &mut Self, k: u8| -> Result<V, Why> {
-            let v = inst.read(Reg::V(areg + k)).ok_or("a global address")?;
+            let v = inst.read(Reg::V(areg + u16::from(k))).ok_or("a global address")?;
             l.i32_of(v)
         };
         let (lo, hi) = (word(self, 0)?, word(self, 1)?);
@@ -3697,7 +3715,7 @@ impl<'a> Lower<'a> {
             for k in 0..n {
                 let x = self.s.m.extract(c, r, u32::from(k));
                 let x = self.as_int(x);
-                self.write(inst, Reg::V(reg + k), x, guard);
+                self.write(inst, Reg::V(reg + u16::from(k)), x, guard);
             }
             return Ok(());
         }
@@ -3974,7 +3992,8 @@ impl<'a> Lower<'a> {
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
         // host waves know every lane runs that block.
         let made = self.def_block.get(&lo).copied();
-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
+        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b))
+            || self.every_lane.as_ref().is_some_and(|all| made.is_none_or(|b| all.get(b).copied().unwrap_or(false)));
         if !self.x.st.active.contains(&lo) && !whole {
             // Bits taken out of a register that joins a lane mask and data,
             // lowered as the number it is (the ray tracer's SGPRs, reused
@@ -4132,13 +4151,13 @@ impl<'a> Lower<'a> {
                 let x = self.src0.expect("checked");
                 self.as_float(x)
             }
-            Operand::Vector { reg, .. } | Operand::Scalar { code: reg, .. }
+            Operand::Vector { .. } | Operand::Scalar { .. }
                 if !matches!(op, Operand::Scalar { code: NULL, .. }) =>
             {
-                let r = if matches!(op, Operand::Vector { .. }) {
-                    Reg::V(reg)
-                } else {
-                    Reg::S(reg)
+                let r = match op {
+                    Operand::Vector { reg, .. } => Reg::V(reg),
+                    Operand::Scalar { code, .. } => Reg::S(code),
+                    _ => unreachable!(),
                 };
                 let val = inst.read(r).ok_or("an unread operand")?;
                 match self.floats.get(&val) {
@@ -5450,7 +5469,7 @@ impl<'a> Lower<'a> {
         };
         (0..n)
             .map(|k| {
-                let v = inst.read(Reg::V(reg + k)).ok_or("an unread operand")?;
+                let v = inst.read(Reg::V(reg + u16::from(k))).ok_or("an unread operand")?;
                 self.i32_of(v)
             })
             .collect()
@@ -8720,8 +8739,8 @@ impl<'a> Lower<'a> {
                 let indexed_src = name != "v_movreld_b32";
                 let value = if indexed_src {
                     let mut r = self.s.m.i32(0);
-                    for k in 0..=255u8.saturating_sub(sreg) {
-                        let Some(x) = inst.read(Reg::V(sreg + k)) else {
+                    for k in 0..=(crate::ir::MAX_VGPRS - 1).saturating_sub(sreg) {
+                        let Some(x) = inst.read(Reg::V(sreg + u16::from(k))) else {
                             break;
                         };
                         let x = self.i32_of(x)?;
@@ -8736,18 +8755,18 @@ impl<'a> Lower<'a> {
                 if name == "v_movrels_b32" {
                     return int(self, value);
                 }
-                for k in 0..=255u8.saturating_sub(dreg) {
-                    let Some(_) = inst.write(Reg::V(dreg + k)) else {
+                for k in 0..=(crate::ir::MAX_VGPRS - 1).saturating_sub(dreg) {
+                    let Some(_) = inst.write(Reg::V(dreg + u16::from(k))) else {
                         break;
                     };
-                    let old = match inst.read(Reg::V(dreg + k)) {
+                    let old = match inst.read(Reg::V(dreg + u16::from(k))) {
                         Some(o) => self.i32_of(o)?,
                         None => self.s.m.i32(0),
                     };
                     let kk = self.s.m.i32(u32::from(k));
                     let is = self.s.m.cmp(c, pred::EQ, m0, kk);
                     let x = self.s.m.select(c, is, value, old);
-                    self.write_placed(inst, Reg::V(dreg + k), x, guard);
+                    self.write_placed(inst, Reg::V(dreg + u16::from(k)), x, guard);
                 }
                 Ok(())
             }
@@ -9336,8 +9355,11 @@ impl<'a> Lower<'a> {
             "v_permlane16_b32" | "v_permlanex16_b32" => {
                 // RDNA2 ISA 12.12: each nibble of {src2, src1} selects a lane
                 // in this row of 16, or the other row of the same 32-lane half.
-                // OP_SEL[0:1] are fetch-inactive and bound-control, not half selects.
-                if v.abs != 0 || v.neg != 0 || v.opsel & !3 != 0 {
+                // OP_SEL[0:1] are fetch-inactive and bound-control, not half selects;
+                // OP_SEL[2:3] (src2 and the result) select halves of 16-bit operands only,
+                // nothing in this 32-bit operation (`v_permlanex16_b32 v3, v2, -1, -1` with
+                // OP_SEL 0b1001, which the title's programs use).
+                if v.abs != 0 || v.neg != 0 {
                     return Err("permlane input modifiers");
                 }
                 self.cross_lane(false)?;
@@ -11503,7 +11525,7 @@ impl<'a> Lower<'a> {
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit
     /// results keep the register's high half (GFX10).
-    fn low_half(&mut self, inst: &Inst, reg: u8, x: V) -> V {
+    fn low_half(&mut self, inst: &Inst, reg: u16, x: V) -> V {
         let c = self.cur;
         let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
             Some(Ok(o)) => o,
@@ -11605,7 +11627,7 @@ impl<'a> Lower<'a> {
         let mut regs = Vec::new();
         for a in addr {
             if let Operand::Vector { reg, dwords } = *a {
-                regs.extend((0..dwords).map(|k| reg + k));
+                regs.extend((0..dwords).map(|k| reg + u16::from(k)));
             }
         }
         // Full 32-bit address VGPR at `reg_idx` (offset, bias, z-compare).
@@ -11798,7 +11820,7 @@ impl<'a> Lower<'a> {
             for k in 0..4u8 {
                 // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
-                let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
+                let v = inst.read(Reg::V(reg + u16::from(r))).ok_or("image store data")?;
                 vals.push(if *d16 {
                     let mut x = self.i32_of(v)?;
                     if k % 2 == 1 {
@@ -11876,7 +11898,7 @@ impl<'a> Lower<'a> {
                 } else {
                     self.s.m.extract(c, d, ch)
                 };
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+                self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
             return Ok(());
         }
@@ -11997,7 +12019,7 @@ impl<'a> Lower<'a> {
                         &[h, sh, x0, x1, x2, clamped],
                     );
                     let x = self.as_int(lod);
-                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                    self.write(inst, Reg::V(reg + k as u16), x, guard);
                 }
                 return Ok(());
             }
@@ -12372,7 +12394,7 @@ impl<'a> Lower<'a> {
                 .collect();
         }
         for (k, x) in xs.into_iter().enumerate() {
-            self.write(inst, Reg::V(reg + k as u8), x, guard);
+            self.write(inst, Reg::V(reg + k as u16), x, guard);
         }
         Ok(())
     }
@@ -12500,7 +12522,7 @@ impl<'a> Lower<'a> {
             return Err("a buffer address");
         };
         let vaddr = |l: &mut Self, k: u8| -> Result<V, Why> {
-            let v = inst.read(Reg::V(areg + k)).ok_or("a buffer address")?;
+            let v = inst.read(Reg::V(areg + u16::from(k))).ok_or("a buffer address")?;
             l.i32_of(v)
         };
         let index = if *idxen { Some(vaddr(self, 0)?) } else { None };
@@ -12583,7 +12605,7 @@ impl<'a> Lower<'a> {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
                 let x = self.cbuffer_dword(h, a);
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+                self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
             return Ok(());
         }
@@ -12860,7 +12882,7 @@ impl<'a> Lower<'a> {
                 xs = self.d16_channels(f, xs)?;
             }
             for (k, x) in xs.into_iter().enumerate() {
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+                self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
             return Ok(());
         }
@@ -12956,14 +12978,14 @@ impl<'a> Lower<'a> {
                         None => h,
                     });
                 }
-                self.write(inst, Reg::V(reg + k as u8), x.expect("a channel"), guard);
+                self.write(inst, Reg::V(reg + k as u16), x.expect("a channel"), guard);
             }
             return Ok(());
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
             let x = self.as_int(x);
-            self.write(inst, Reg::V(reg + k as u8), x, guard);
+            self.write(inst, Reg::V(reg + k as u16), x, guard);
         }
         Ok(())
     }
@@ -13549,7 +13571,15 @@ impl<'a> Lower<'a> {
         // lowered they keep drawing with that zero.
         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some());
-        let mut work: Vec<Value> = if strict {
+        // A folded program (`crate::fold`) reads its EXEC pair as a number wherever the console
+        // reads a first lane (`s_cmp_lg_u32 E.lo, 0`: which half holds the first lane). Where
+        // that pair comes through a join that only a loop header's join reads, the zero above
+        // would say "no lane in the lower half" from the second iteration on, and the read would
+        // take the upper half's first lane (with no lane there, a stale one). So there the joins
+        // of lane masks are read too, whatever the switch: a mask has a DXIL form, the ballot of
+        // its lanes.
+        let folded = FOLDED.get();
+        let mut work: Vec<Value> = if strict || folded {
             self.read_phis.iter().copied().collect()
         } else {
             Vec::new()
@@ -13559,7 +13589,9 @@ impl<'a> Lower<'a> {
                 continue;
             };
             for &a in &p.blocks[b].phis[i].args {
-                if self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
+                let st = self.x.st;
+                let taken = strict || st.masks.contains_key(&a) || st.highs.contains_key(&a);
+                if taken && self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
                     work.push(a);
                 }
             }

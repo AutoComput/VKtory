@@ -28,6 +28,11 @@ Contributions taken in through pull requests to VIctory after the fork point inc
 (XTaskQueue ports), Mumogg (title memory range), Deliu Alexandru-Darius (cube-map denormals), and
 fxceless (BC7 rotation in BCPack).
 
+The exact form of the console's 64-lane compute programs on hosts of 32-lane waves (two console
+lanes per host lane: the shader translator's `fold.rs`, its lowering and its GPU tests) is ported
+from VIctory-NVIDIA (https://github.com/trustno1-coder/VIctory-NVIDIA), work by
+aventureroestelar-source, with Peter Großmann's fix for the joins of folded lane masks.
+
 ## Prior art read
 
 shadPS4, vkd3d-proton, dxil-spirv (MIT, used as the DXIL to SPIR-V step), DXVK, Wine/Proton, XCL
