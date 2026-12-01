@@ -431,9 +431,24 @@ umem fault passed on: {} {at:#x} ours {ours} state {:#x} protect {:#x} type {:#x
                     if unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) } == 0 {
                         return Err(fail("releasing the caller's allocation", base, aend - base));
                     }
-                    // SAFETY: the range was just released, so it is free.
-                    if !unsafe { placeholder(base, aend - base) } {
-                        return Err(fail("reserving the released range as a placeholder", base, aend - base));
+                    // Between the release and the reservation another thread's allocation can
+                    // land in the range (the system places it; the graphics driver's threads
+                    // allocate at any time). A short-lived one goes again: tried for a while.
+                    let mut tries = 0;
+                    // SAFETY: the range was just released; the reservation fails while anything else holds part of it.
+                    while !unsafe { placeholder(base, aend - base) } {
+                        tries += 1;
+                        if tries == 200 {
+                            // SAFETY: plain data filled in by the query.
+                            let mut who: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                            // SAFETY: a valid out pointer of the right size.
+                            unsafe { VirtualQuery(base as *const c_void, &mut who, std::mem::size_of_val(&who)) };
+                            return Err(io::Error::other(format!(
+                                "reserving the released range as a placeholder at {base:#x}+{:#x}: taken meanwhile (at its start: allocation base {:#x}, region {:#x}, state {:#x}, type {:#x}, protect {:#x})",
+                                aend - base, who.AllocationBase as usize, who.RegionSize, who.State, who.Type, who.Protect
+                            )));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                 }
                 p = aend;
