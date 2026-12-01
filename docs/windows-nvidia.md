@@ -81,9 +81,25 @@ Both `VICTORY_HOST_MAX_WAVE` and `VKB_CBV_SSBO` are set by `play.ps1`.
 | Barriers and descriptor copies | ~590 ms | ~306 ms | 16,000 a frame |
 | Draws | ~89 ms | ~90 ms | 6,300 draws |
 
+## Shader reads from imported host memory
+
+A compute shader reading 1 GiB of words through a device address, the same words in VRAM and in
+imported host memory (a million threads, 64 reads each; best of three):
+
+| Reads | VRAM | Host memory | |
+|---|---|---|---|
+| each index from the word before, over 1 GiB | 6.9 ms | 620 ms | 90x |
+| each index from the word before, over 1 MiB | 1.4 ms | 211 ms | 155x |
+| in order, over 1 GiB | 2.2 ms | 464 ms | 211x |
+| each index from the word before, over 64 KiB | 0.3 ms | 0.8 ms | 3x |
+
+All title memory is imported host memory here, so every texture, buffer and structure the title's
+shaders read costs this. It is the frame time: the profile's long dispatches are the ones that read
+much title memory, and the card reports itself busy at a low power draw.
+
 ## Open
 
 - Five compute programs keep per-lane branches (e4a9f58e, 2da4beb3, aab1b3c7, 52ab310c, 0ae69044).
 - The cost of an epoch prologue on this device.
-- Why single dispatches take 0.1-0.3 s on this card (the GPU reports itself busy at a low power draw).
+- Title memory the GPU reads in VRAM (host memory is 90-200x slower to read from shaders): a VRAM copy of the pages behind the title window, kept up from the host pages.
 - The Series S device loss.
