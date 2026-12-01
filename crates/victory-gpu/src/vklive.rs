@@ -4,7 +4,7 @@
 //!
 //! The recorder (`crate::record`) makes the events, in the capture's own format, from process
 //! start; instead of a file they go into a buffer handed to the unix side in batches: at each
-//! queue call (Execute, Signal, Wait, Present) and at 8 MiB. The unix side copies a batch and
+//! queue call (Execute, Signal, Wait, Present, a CPU fence signal) and at 8 MiB. The unix side copies a batch and
 //! returns; its renderer thread replays it on the umem device and shows the title's present source
 //! in the title's own window ([`send_window`]).
 use std::ffi::c_void;
@@ -313,9 +313,14 @@ pub(crate) fn write_then(events: &[(u8, &[u8])], sequence: &AtomicU64, then: Opt
         b.extend_from_slice(payload);
         if kind == crate::record::CALL && payload.len() >= 2 {
             let entry = u16::from_le_bytes([payload[0], payload[1]]);
-            // Execute, Signal, Wait, Present; and CopyPageMappingsRanges (105), a queue operation the
-            // renderer releases in queue order (maporder): it goes to the unix side at once.
-            queue_call |= (100..=103).contains(&entry) || entry == crate::record::Entry::CopyPageMappingsRanges as u16;
+            // Execute, Signal, Wait, Present; CopyPageMappingsRanges (105), a queue operation the
+            // renderer releases in queue order (maporder): it goes to the unix side at once; and a
+            // CPU fence signal (311), on which the renderer releases lists held behind a wait for the
+            // fence: the writes made before it go in front of it (`written_first`), as for a submission.
+            use crate::record::Entry;
+            queue_call |= (100..=103).contains(&entry)
+                || entry == Entry::CopyPageMappingsRanges as u16
+                || entry == Entry::FenceSignal as u16;
         }
     }
     if let Some(then) = then {
