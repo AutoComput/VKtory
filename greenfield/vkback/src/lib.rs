@@ -31,6 +31,7 @@ mod selfread;
 pub mod present;
 pub mod hotkey;
 pub mod texwatch;
+mod vramcopy;
 pub mod backoff;
 pub mod pipejob;
 pub mod layout;
@@ -524,6 +525,8 @@ pub struct VulkanBackend {
     /// Live: the textures filled from title memory that the PE side's write reports mark dirty
     /// (`texwatch`); only those are filled again (`VKB_TEX_POLL=1`: the old turns at presents).
     pub texw: texwatch::TexWatch,
+    /// Which title blocks have a VRAM copy (`vramcopy`).
+    pub(crate) vc: vramcopy::Policy,
     tex_poll: bool,
     /// Live: image clears, uploads and GPU fills, recorded here instead of a submit and an idle
     /// wait each; submitted ahead of the next batch (`flush_setup`, `submit`).
@@ -884,6 +887,7 @@ impl VulkanBackend {
                 fill_info: HashMap::new(),
                 refresh_at: 0,
                 texw: Default::default(),
+                vc: Default::default(),
                 tex_poll: crate::envc!("VKB_TEX_POLL").is_ok_and(|v| v == "1"),
                 setup: None,
                 setup_ops: 0,
@@ -3086,6 +3090,7 @@ impl VulkanBackend {
     /// Copies title memory to title memory (split at the umem mappings' ends).
     fn copy_memory_range(&mut self, cb: vk::CommandBuffer, mut dst: u64, mut src: u64, mut len: u64) {
         let (dst0, src0, len0) = (dst, src, len);
+        self.vc_gpu_writes(dst, len);
         rtcheck::copy(dst, src, len);
         crate::maporder::check(src, len);
         crate::maporder::check(dst, len);

@@ -559,6 +559,9 @@ impl Live {
                                     if let Some(desc) = r.desc {
                                         let address = r.address.or(o.addresses.first().copied()).or_else(|| r.heap.and_then(|(h, off)| self.be.cfg.heap_addrs.get(&h).map(|b| b + off)));
                                         umem::lockwait::lock(&self.meta).unwrap().insert(o.id, ResMeta { desc, address });
+                                        if let Some(a) = address {
+                                            self.be.vc_resource(a, r.size, desc.is_buffer(), desc.flags);
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -674,6 +677,9 @@ impl Live {
                 self.slot_reads(&retry, seq);
                 self.be.index_slots_end();
                 let drop = self.lag > self.lag_limit;
+                if let Some(l) = self.be.vc_tick() {
+                    (self.log)(&format!("vkback live: {l}"));
+                }
                 // Textures whose memory was written since: filled again ahead of these lists.
                 if !drop {
                     self.be.refresh_dirty();

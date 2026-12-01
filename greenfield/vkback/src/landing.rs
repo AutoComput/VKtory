@@ -76,6 +76,7 @@ impl VulkanBackend {
         }
         // In place where umem backs the footprint. As the upload: a footprint cut by its run would be
         // written over another object's bytes (counted by `span`, not copied).
+        self.vc_gpu_writes(at, len);
         if let Some(loc) = self.span(at, len, "texture readback footprint past its buffer object run") {
             if loc.remaining >= len {
                 unsafe { self.vk.cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, loc.buffer, &[region(loc.offset)]) };
@@ -116,6 +117,7 @@ impl VulkanBackend {
         if kind == 2 {
             self.stamps.push((address, 1, count, bytes));
         }
+        self.vc_gpu_writes(address, data.len() as u64);
         let Some(d) = self.tm.as_ref().and_then(|t| t.locate_span(address, data.len() as u64)) else {
             if kind == 2 {
                 // Every result is a stamp the PE side writes at completion (8 bytes each): nothing lost.
@@ -148,6 +150,7 @@ impl VulkanBackend {
         let Some(cb) = self.cb else { return };
         let n: u64 = if bits == 64 { 8 } else { 4 };
         let bytes = value.to_le_bytes();
+        self.vc_gpu_writes(address, n);
         let Some(d) = self.tm.as_ref().and_then(|t| t.locate_span(address, n)) else {
             let tl = umem::timeline::hole("label write into no title memory", address);
             self.fail("label write into memory umem does not back (dropped)", || format!("{address:#x} = {value:#x} {tl}"));

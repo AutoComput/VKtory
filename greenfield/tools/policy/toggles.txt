@@ -86,6 +86,7 @@ VKB_CLEAR_CONVERT      ab     0 = clear integer targets with float bits instead 
 VKB_TEXTURE_SWEEP      ab     texture sweep (texture code)
 VKB_TEX_LAZY           ab     vk-replay
 VKB_TEX_POLL           ab     texture polling (texture code)
+VKB_VRAM_COPY          ab     0 = no VRAM copies of title blocks the GPU only reads (default on where title memory is host memory: Windows; vkback vramcopy.rs, umem shadow.rs)
 VKB_TITLE_KIND         ab     title memory kind in the replay (+11% in GTT, one run)
 VKB_TRACE              debug
 VKB_TRANSLATE_DIR      path

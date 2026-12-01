@@ -81,6 +81,7 @@ impl VulkanBackend {
             }
         }
         self.view_addr.insert(slot_addr, addr);
+        if kind == 0 { self.vc_reads(addr, len) } else { self.vc_gpu_writes(addr, len) }
         // The stride table first: a slot that ends up null below must not keep the previous view's
         // entry (vk18: a null CBV kept 0x80000008, sending its reads down the typed-buffer path).
         // victory-gpu `write_view_address`: a buffer view's title address (where it begins), 0 for a

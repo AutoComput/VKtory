@@ -194,6 +194,9 @@ impl VulkanBackend {
         if info.tiling != frame::texture::Tiling::Linear || info.mips != 1 || info.layers != 1 {
             return Ok(None);
         }
+        if uav {
+            self.vc_gpu_writes(address, tiled_bytes);
+        }
         let (w, h) = (desc.width as u32, desc.height.max(1));
         let pitch = (u64::from(w) * u64::from(bpp)).next_multiple_of(256);
         if tiled_bytes < pitch * u64::from(h) {

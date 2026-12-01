@@ -33,6 +33,7 @@ impl VulkanBackend {
     /// textures there are dirty and are filled again at the next [`Self::refresh_dirty`].
     pub fn title_written(&mut self, ranges: &[(u64, u64)]) {
         self.gap_reports(ranges);
+        self.vc_written(ranges);
         let tm = self.tm.as_ref();
         // By backing address, not `locate`'s device address: in sparse-window mode that is one per view, so a
         // DirectStorage write through the pool window never matched the texture's own view (vk50: blocks of
