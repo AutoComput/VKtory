@@ -33,6 +33,7 @@ struct Ctx {
 	unsigned num_roots = 0;
 	bool ssbo_roots = false;
 	unsigned push_base = 0; // words: this stage's whole push block starts here
+	bool cbv_ssbo = false;  // VKB_CBV_SSBO=1: the heap's constant views are storage buffers
 	std::string log;
 };
 
@@ -109,7 +110,8 @@ static dxil_spv_bool cbv_cb(void *u, const dxil_spv_d3d_binding *b, dxil_spv_cbv
 		out->push_constant = DXIL_SPV_TRUE; out->vulkan.push_constant.offset_in_words = 0; return DXIL_SPV_TRUE;
 	}
 	if (!heap) { if (root_bda(c, 0, b, &out->vulkan.uniform_binding)) return DXIL_SPV_TRUE; fail(c, "cbv", b); return DXIL_SPV_FALSE; }
-	heap_bind(&out->vulkan.uniform_binding, SET_RES, B_UBO, DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_UBO);
+	// The heap's constant views: uniform buffers, or storage buffers with VKB_CBV_SSBO=1 (vkback layout.rs).
+	heap_bind(&out->vulkan.uniform_binding, SET_RES, B_UBO, c->cbv_ssbo ? DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO : DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_UBO);
 	return DXIL_SPV_TRUE;
 }
 static dxil_spv_bool smp_cb(void *u, const dxil_spv_d3d_binding *b, dxil_spv_vulkan_binding *v) {
@@ -134,6 +136,7 @@ static std::string esc(const std::string &s) {
 int main(int argc, char **argv) {
 	if (argc < 3) return 2;
 	Ctx ctx; unsigned user_dwords = 0; bool vkmm = false, legacy_coh = false;
+	{ const char *e = getenv("VKB_CBV_SSBO"); ctx.cbv_ssbo = e && !strcmp(e, "1"); }
 	for (int i = 3; i < argc; i++) {
 		if (!strcmp(argv[i], "--user-dwords") && i + 1 < argc) user_dwords = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--vkmm")) vkmm = true;
@@ -180,6 +183,7 @@ int main(int argc, char **argv) {
 		// (VICTORY_HOST_MAX_WAVE=32, as the translator is told).
 		const char *max_wave = getenv("VICTORY_HOST_MAX_WAVE");
 		OPT(dxil_spv_option_subgroup_properties, {DXIL_SPV_OPTION_SUBGROUP_PROPERTIES}, 32, (max_wave && !strcmp(max_wave, "32")) ? 32u : 64u);
+		if (ctx.cbv_ssbo) OPT(dxil_spv_option_bindless_cbv_ssbo_emulation, {DXIL_SPV_OPTION_BINDLESS_CBV_SSBO_EMULATION}, DXIL_SPV_TRUE);
 		OPT(dxil_spv_option_compute_shader_derivatives, {DXIL_SPV_OPTION_COMPUTE_SHADER_DERIVATIVES}, DXIL_SPV_FALSE, DXIL_SPV_TRUE);
 		OPT(dxil_spv_option_denorm_preserve_support, {DXIL_SPV_OPTION_DENORM_PRESERVE_SUPPORT}, DXIL_SPV_TRUE, DXIL_SPV_TRUE);
 		OPT(dxil_spv_option_quad_control_reconvergence, {DXIL_SPV_OPTION_QUAD_CONTROL_RECONVERGENCE}, DXIL_SPV_TRUE, DXIL_SPV_TRUE, DXIL_SPV_FALSE);

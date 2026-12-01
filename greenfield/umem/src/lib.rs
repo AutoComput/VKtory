@@ -732,7 +732,12 @@ impl Memory {
                 }
                 match st.chunks.iter().find(|(_, c)| da >= c.device_address && da - c.device_address < c.size) {
                     Some((id, c)) => format!("chunk {id} ({:?}) +{:#x} of {:#x}", c.kind, da - c.device_address, c.size),
-                    None => other(da).unwrap_or_else(|| "nobody's known buffer".into()),
+                    None => {
+                        // (An address used without the windows' bias would be a title address itself.)
+                        let raw = st.maps.range(..=da as usize).next_back().filter(|(&s, m)| (da as usize) < s + m.len as usize)
+                            .map_or(String::new(), |(&s, m)| format!("; as a title address: in the mapping {s:#x}+{:#x}", m.len));
+                        format!("{}{raw}", other(da).unwrap_or_else(|| "nobody's known buffer".into()))
+                    }
                 }
             };
             let a: Vec<String> = addrs.iter().take(counts.address_info_count as usize)

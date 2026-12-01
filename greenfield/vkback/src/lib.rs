@@ -703,7 +703,7 @@ impl VulkanBackend {
                 props.storage_texel_buffer_descriptor_size as u64,
                 props.storage_buffer_descriptor_size as u64,
                 props.storage_buffer_descriptor_size as u64,
-                props.uniform_buffer_descriptor_size as u64,
+                if layout::cbv_ssbo() { props.storage_buffer_descriptor_size } else { props.uniform_buffer_descriptor_size } as u64,
             ];
             let sampler_size = props.sampler_descriptor_size as u64;
             let boff: Vec<u64> = (0..7).map(|i| dbx.get_descriptor_set_layout_binding_offset(l0, i)).collect();

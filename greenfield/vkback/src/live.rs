@@ -231,6 +231,8 @@ pub struct Live {
     toggles: crate::switches::Toggles,
     /// `<shot>.gpuprof`: 1 while the profiled frame records (gpuprof.rs).
     gpuprof: bool,
+    /// `VKB_NO_RTBUILD`: structure-builder pipelines put on the skip list.
+    builders_left_out: u64,
     /// Frame flight recorder (frec.rs): one record per present.
     frec: crate::frec::Rec,
     /// The frame gpuprof records now was started by the `VKB_FREC_ARM` window.
@@ -327,9 +329,8 @@ impl Live {
         let m2 = meta.clone();
         be.set_texture_provider(Box::new(move |k| provide(&m2, k)));
         be.live = true;
-        // The live switch VKB_NO_RTBUILD (structure builder off) was removed in the instance-node merge
-        // (2026-11-29, rule 28): the builder is needed (lit interiors, f267950f). vk-replay keeps it while
-        // recordings use the recording arena, where the builder does not work yet.
+        // The structure builder runs by default (lit interiors need it); `VKB_NO_RTBUILD=1` leaves its
+        // pipelines out (`call`, at `Call::PipelineBuilder`).
         be.debug_ops(false);
         crate::watch::start();
         be.use_direct_descriptors();
@@ -372,6 +373,7 @@ impl Live {
             rdc_on: false,
             toggles: Default::default(),
             gpuprof: false,
+            builders_left_out: 0,
             frec: crate::frec::Rec::new(),
             frec_window: false,
             ev_counts: [0; 9],
@@ -592,6 +594,15 @@ impl Live {
         };
         if let Call::PipelineBuilder { pipeline, builder } = rec.call {
             self.be.set_builder(pipeline, builder);
+            // `VKB_NO_RTBUILD=1`: the structure builder's dispatches are left out (its pipelines
+            // go on the skip list), for cards where its programs cost seconds a frame.
+            if builder && crate::envc!("VKB_NO_RTBUILD").is_ok() {
+                self.be.skip_pipes.insert(format!("{pipeline:x}"));
+                self.builders_left_out += 1;
+                if self.builders_left_out == 1 {
+                    (self.log)("vkback live: VKB_NO_RTBUILD: the ray-tracing structure builder's pipelines are left out");
+                }
+            }
             return;
         }
         if matches!(rec.call, Call::ViewEntry { .. } | Call::ViewShape { .. } | Call::ViewForget { .. }) {

@@ -92,6 +92,8 @@ $settings = @{
     VICTORY_KEYS_FILE         = Join-Path $run 'keys.txt'
     # The card's waves have 32 lanes (NVIDIA): console wave64 programs take their 32-lane forms.
     VICTORY_HOST_MAX_WAVE     = '32'
+    # Its uniform buffers start on 64 bytes, its storage buffers on 16: constant views are storage buffers.
+    VKB_CBV_SSBO              = '1'
 }
 if ($Tables) { $settings.VICTORY_BCPACK_TABLES = (Resolve-Path $Tables).Path }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }

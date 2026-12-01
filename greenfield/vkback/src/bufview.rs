@@ -142,10 +142,12 @@ impl VulkanBackend {
         made == descjob::Located::Yes
     }
 
-    /// Offset alignment of a storage or uniform buffer view (a CBV is both: binding 6 and its raw twin). RADV: 4.
+    /// Offset alignment of a storage or uniform buffer view (a CBV is both: binding 6 and its raw
+    /// twin; with `layout::cbv_ssbo` both are storage buffers). RADV: 4.
     pub(crate) fn view_align(&self) -> u64 {
         let l = &self.d.limits;
-        l.min_storage_buffer_offset_alignment.max(l.min_uniform_buffer_offset_alignment).max(4)
+        let constants = if crate::layout::cbv_ssbo() { 0 } else { l.min_uniform_buffer_offset_alignment };
+        l.min_storage_buffer_offset_alignment.max(constants).max(4)
     }
 
     /// Offset alignment of a texel buffer view.

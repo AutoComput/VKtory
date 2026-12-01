@@ -50,6 +50,7 @@ pub fn make(d: &Dev, heap_slots: u32) -> Result<Layout, String> {
     }
     let e = |x: vk::Result| format!("vulkan: {x}");
     let all = vk::ShaderStageFlags::ALL;
+    let constants = if cbv_ssbo() { vk::DescriptorType::STORAGE_BUFFER } else { vk::DescriptorType::UNIFORM_BUFFER };
     let ty = [
         vk::DescriptorType::SAMPLED_IMAGE,
         vk::DescriptorType::STORAGE_IMAGE,
@@ -57,7 +58,7 @@ pub fn make(d: &Dev, heap_slots: u32) -> Result<Layout, String> {
         vk::DescriptorType::STORAGE_TEXEL_BUFFER,
         vk::DescriptorType::STORAGE_BUFFER,
         vk::DescriptorType::STORAGE_BUFFER,
-        vk::DescriptorType::UNIFORM_BUFFER,
+        constants,
     ];
     let counts = desc_counts(heap_slots);
     let b0: Vec<_> = ty
@@ -175,4 +176,14 @@ mod sampler_slot_tests {
         assert_eq!(sampler_slots([0, 2, 1]), 2);
         assert_eq!(sampler_slots([3, 12]), 9);
     }
+}
+
+/// `VKB_CBV_SSBO=1`: the heap's constant views (binding 6) are storage buffers, in the shaders
+/// (dxil-probe reads the same variable) and in the layout. For a device whose uniform buffers
+/// must start on coarser boundaries than its storage buffers (NVIDIA: 64 bytes against 16; RADV: 4
+/// and 4): the title's constant views sit on 16 bytes, and as uniform buffers nearly all of them
+/// would need a copy (exact.rs).
+pub(crate) fn cbv_ssbo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envc!("VKB_CBV_SSBO").is_ok_and(|v| v.trim() == "1"))
 }
