@@ -117,12 +117,15 @@ impl SamplerKey {
 fn canonical_sampler(d: &Dev, q: Option<&SamplerDesc>) -> (SamplerDesc, vk::BorderColor, Option<[f32; 4]>, SamplerKey) {
     let dflt = SamplerDesc { filter: 0x15, address: [3, 3, 3], bias: 0.0, aniso: 1, cmp: 1, border: 0, border_rgba: None, min_lod: 0.0, max_lod: 1000.0 };
     let q = viewdesc::sanitise_sampler(&q.copied().unwrap_or(dflt), d.limits.max_sampler_lod_bias);
-    let (border, custom) = match viewdesc::border_color(&q, d.custom_border) {
-        (_, Some(_)) if !viewdesc::custom_border_room() => (vk::BorderColor::FLOAT_TRANSPARENT_BLACK, None),
-        b => b,
-    };
+    let (border, custom) = viewdesc::border_color(&q, d.custom_border);
     let key = SamplerKey::new(&q, border, custom);
     (q, border, custom, key)
+}
+
+/// The border a sampler is made with: a custom colour only while the device has room for one more
+/// (asked once per sampler made, never for a sampler the pool already holds).
+fn border_made(border: vk::BorderColor, custom: Option<[f32; 4]>) -> (vk::BorderColor, Option<[f32; 4]>) {
+    if custom.is_some() && !viewdesc::custom_border_room() { (vk::BorderColor::FLOAT_TRANSPARENT_BLACK, None) } else { (border, custom) }
 }
 
 /// The layout of one pipeline: sets 0 and 1 of [`make`] plus set 2 with its static samplers
@@ -152,12 +155,16 @@ pub fn with_samplers(d: &Dev, sets: [vk::DescriptorSetLayout; 2], descs: &[Optio
 /// A static sampler from the device's pool: one `VkSampler` per distinct description, owned by `d`.
 fn pooled_sampler(d: &Dev, q: Option<&SamplerDesc>) -> Result<vk::Sampler, String> {
     let (q, border, custom, key) = canonical_sampler(d, q);
-    d.sampler_pool.get_or_insert(key, || create_sampler(d, &q, border, custom))
+    d.sampler_pool.get_or_insert(key, || {
+        let (border, custom) = border_made(border, custom);
+        create_sampler(d, &q, border, custom)
+    })
 }
 
 /// A D3D12 sampler (static description or heap sampler) as a Vulkan sampler the caller owns.
 pub fn sampler(d: &Dev, q: Option<&SamplerDesc>) -> Result<vk::Sampler, String> {
     let (q, border, custom, _) = canonical_sampler(d, q);
+    let (border, custom) = border_made(border, custom);
     create_sampler(d, &q, border, custom)
 }
 

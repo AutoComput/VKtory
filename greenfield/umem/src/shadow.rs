@@ -324,6 +324,8 @@ impl Memory {
     /// that comes while it runs must be told again (the caller guards the blocks before it calls).
     /// A block whose copy cannot be made equal loses it. Returns the copies made equal.
     pub fn shadow_refresh(&self, ranges: &[(usize, u64)]) -> u64 {
+        // Before the state lock: its drop sends binds and takes that lock itself.
+        let _after = self.send_after();
         let mut st = self.lock_state();
         if st.shadow.blocks.is_empty() { return 0; }
         let mut keys: Vec<(u32, u64)> = Vec::new();
@@ -339,13 +341,14 @@ impl Memory {
         keys.sort_unstable();
         keys.dedup();
         if keys.is_empty() { return 0; }
+        keys.retain(|k| st.chunks.contains_key(&k.0));
         let copies: Vec<_> = keys.iter().map(|k| {
             let e = &st.shadow.blocks[k];
             (st.chunks[&k.0].buffer, k.1, st.shadow.slabs[e.slab as usize].buffer, u64::from(e.slot) * BLOCK)
         }).collect();
+        if copies.is_empty() { return 0; }
         // SAFETY: the chunk buffers and the slab buffers are live while the state lock is held.
         if unsafe { self.shadow_copy(&mut st, &copies) } { return keys.len() as u64; }
-        let _after = self.send_after();
         for key in keys { self.shadow_drop(&mut st, key); }
         st.stats.shadow_blocks = st.shadow.blocks.len() as u64;
         0
