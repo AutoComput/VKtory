@@ -8,7 +8,7 @@ if [ ! -f "$VKTORY_CONFIG" ]; then
 fi
 # shellcheck source=vktory.example.conf
 . "$VKTORY_CONFIG"
-export VKTORY_GAME_DIR VKTORY_TITLE_EXE VKTORY_PROTON VKTORY_DATA VKTORY_PREFIX VKTORY_RUNS VKTORY_BIN VKTORY_JOBS VKTORY_LOCK
+export VKTORY_ROOT VKTORY_GAME_DIR VKTORY_TITLE_EXE VKTORY_PROTON VKTORY_DATA VKTORY_PREFIX VKTORY_RUNS VKTORY_BIN VKTORY_JOBS VKTORY_LOCK
 
 # heavy <label> <command...>: a CPU-heavy job (build, whole-store translation), through the build
 # lock when VKTORY_LOCK=1, always at low priority.

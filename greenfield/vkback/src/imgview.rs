@@ -34,8 +34,10 @@ impl VulkanBackend {
         Ok(v)
     }
 
-    /// Takes the views made of `image` out of the view cache (to retire them with it).
+    /// Takes the views made of `image` out of the view cache (to retire them with it), and its in-place
+    /// layout record (a later image may get the same handle).
     pub(crate) fn take_views(&mut self, image: vk::Image) -> Vec<vk::ImageView> {
+        self.tex_in_place.layouts.remove(&image);
         self.views_of.remove(&image).unwrap_or_default().iter().filter_map(|k| self.views.remove(k)).collect()
     }
 }

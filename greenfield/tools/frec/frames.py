@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""frames.py <run-dir> [from_s to_s] [-m min_ms] [-n N] [-l labels] [--no-perf]: the frame flight recorder's reader (AGENTS.md
+"""frames.py <run-dir> [from_s to_s] [-m min_ms] [-n N] [-l labels] [--no-perf] [--require-world]: the frame flight recorder's reader (AGENTS.md
 rule 33 catalog: tools.md "Frame flight recorder"). Grown from <scratch>/spikes/frames.py (stream-spikes).
 
 A frame = the stretch between two renderer 'present' events of the lat trace (the title's Present calls as vkback
@@ -25,6 +25,8 @@ MIN = 33.3; N = 20; PERF = True; LABELS = 25
 if '-m' in a: i = a.index('-m'); MIN = float(a[i + 1]); del a[i:i + 2]
 if '-n' in a: i = a.index('-n'); N = int(a[i + 1]); del a[i:i + 2]
 if '--no-perf' in a: a.remove('--no-perf'); PERF = False
+REQUIRE_WORLD = '--require-world' in a
+if REQUIRE_WORLD: a.remove('--require-world')
 if '-l' in a: i = a.index('-l'); LABELS = int(a[i + 1]); del a[i:i + 2]
 D = a[0]; A = float(a[1]) if len(a) > 1 else 0.0; B = float(a[2]) if len(a) > 2 else 1e9
 
@@ -42,14 +44,24 @@ def mono_anchor():
 
 off_w = mono_anchor()
 world = None
-for l in open(os.path.join(D, 'autorun.txt')):
-    m = re.search(r'in the world at (\d+):(\d+):(\d+)', l)
-    if m:
-        mt = os.stat(os.path.join(D, 'autorun.txt')).st_mtime; d = time.localtime(mt)
-        w_ = time.mktime((d.tm_year, d.tm_mon, d.tm_mday, int(m[1]), int(m[2]), int(m[3]), 0, 0, -1))
-        if w_ > mt + 60: w_ -= 86400   # the run crossed midnight: the world came on the day before the file's last write
-        world = (w_ - off_w) * 1e9
+for log in ('autorun.txt', 'autopress.txt'):
+    path = os.path.join(D, log)
+    if not os.path.isfile(path):
+        continue
+    mt = os.stat(path).st_mtime
+    d = time.localtime(mt)
+    with open(path) as marker:
+        for line in marker:
+            m = re.search(r'in the world at (\d+):(\d+):(\d+)', line)
+            if m:
+                w_ = time.mktime((d.tm_year, d.tm_mon, d.tm_mday, int(m[1]), int(m[2]), int(m[3]), 0, 0, -1))
+                if w_ > mt + 60: w_ -= 86400  # the run crossed midnight
+                world = (w_ - off_w) * 1e9
+                break
+    if world is not None:
         break
+if REQUIRE_WORLD and world is None:
+    sys.exit('frames.py: no world-entry marker in autorun.txt or autopress.txt')
 
 # --- lat trace -----------------------------------------------------------------------------------------------
 ev = []; slow = []; period = 10000; labels = {}; frec = {}; frec_t = {}
@@ -86,9 +98,13 @@ if rm:
     for seq, st in rm.items():
         i = bisect.bisect_left(dn, seq)
         if i < len(dn): st['rmdone'] = rmdone[i][1]
+if not ev:
+    sys.exit('frames.py: no events in the latency trace')
 if world is None: world = ev[0][0]
 ns = period / 1000.0
 pres = [(e[0], e[2]) for e in ev if e[1] == 'present']
+if REQUIRE_WORLD and (len(pres) < 2 or pres[0][0] > world + A * 1e9 or pres[-1][0] < world + B * 1e9):
+    sys.exit(f'frames.py: the present trace does not cover the full world window {A:g}..{B:g} s')
 qpres = [e[0] for e in ev if e[1] == 'qpresent']
 busy = []; wait_t = []; wait_s = []; recvb = []
 g0 = {}; g1 = {}; reached = []; execs = []   # execs: (t, serial) per execd
@@ -250,6 +266,8 @@ for x in frames:
 fresh = lambda x: x['fr'].get('pexl', 0) or x['fr'].get('xl', 0) or x['fr'].get('pipe', 0)
 ovlf = [x for x in frames if fresh(x)]
 frames = [x for x in frames if not fresh(x)]
+if REQUIRE_WORLD and not frames:
+    sys.exit('frames.py: no frames eligible for measurement in the world window')
 
 # --- perf samples ---------------------------------------------------------------------------------------------
 samples = []   # (t_ns, comm, leaf, first known caller)

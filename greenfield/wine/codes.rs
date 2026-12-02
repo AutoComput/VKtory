@@ -67,11 +67,14 @@ pub const OP_LIVE_EVENTS: u32 = 22;
 /// o0 = bytes queued, o1 = batches handled, o2 = 1 if the renderer stopped (panic).
 pub const OP_LIVE_STATS: u32 = 23;
 /// vkback live standalone (`VICTORY_VKBACK=2`, vkback-unix only): a0 = pointer to u64[2 * a1]
-/// (fence, value) pairs the GPU has reached; waits up to a2 ms for one. ret = pairs written. A pair
+/// (fence, value) pairs the GPU has reached; waits up to a2 ms for one. ret = pairs written,
+/// or `DONE_RENDERER_STOPPED`. A pair
 /// whose first word is one of the `DONE_*` tags is no fence: work the PE side does at that point,
 /// in order, before the fences after it. (The `DONE_LAND` tag, readbacks landed by the CPU
 /// into memory umem did not back, is gone with that path: memtimeline 2026-11-29.)
 pub const OP_LIVE_DONE: u32 = 24;
+/// `OP_LIVE_DONE` return value when the renderer can no longer reach fences.
+pub const DONE_RENDERER_STOPPED: i64 = -2;
 /// `OP_LIVE_DONE` tag: write the GPU clock (the D3D12 path's) at the address in the second word.
 pub const DONE_STAMP_GPU: u64 = u64::MAX;
 /// `OP_LIVE_DONE` tag: write the system clock at the address in the second word.

@@ -35,6 +35,7 @@ VKB_VALDUMP            debug  <pixel hash prefix>[:<w>x<h>]: every 32-bit value 
 VKB_DXIL_PROBE         path   dxil-probe tool
 VKB_FILL               test   constant ramp into one R32_FLOAT texture
 VKB_LAT                debug  latency trace (lat.rs)
+VKB_DESC_REWRITE_CHECK debug  compare recorded descriptor words with title memory at execute (live/slots.rs); owner vkback (greenfield/main); reason: TASKS "Descriptors read at record time"; remove once answered
 VKB_FREC_ARM           debug  gpuprof on every frame of a window, slow frames kept (frec.rs)
 VKB_LIVE_CACHE         path   folder of the translations databases, one SQLite file per translator key (default <store>/db, without a store <VKB_LIVE_DIR>/shader-db; shaderdb.rs)
 VKB_LIVE_DIR           path
@@ -75,7 +76,6 @@ VKB_VRAM_COPY          ab     0 = no VRAM copies of title blocks the GPU only re
 VKB_TRACE              debug
 VKB_TRANSLATE_DIR      path
 VKB_WATCH              debug  ranges (may be empty); with it <shot>.watch arms ranges and per-op frames during a run (watch.rs)
-VKB_WATCHMEM           debug
 VKB_WATCH_BIND         debug
 VKB_WATCH_PIPELINE     debug
 VKB_WATCH_ROOT_AT      debug  only ops with a root view at these addresses are saved, before and after (dump.rs watch_roots, struct-writer)
@@ -133,9 +133,6 @@ VICTORY_OPEN_ONE_VIEW                    gpu
 VICTORY_PAGE_PARTS                       gpu
 VICTORY_PAGE_WRITES                      gpu
 VICTORY_PLACED_FILLER                    gpu
-VICTORY_PORT_DESCRIPTORS                 gpu
-VICTORY_PORT_DESCRIPTORS_CHECK           gpu
-VICTORY_PORT_DESCRIPTORS_EVERY           gpu
 VICTORY_SAFE_COPY                        gpu
 VICTORY_SAME_RECORDS                     gpu
 VICTORY_SHADER_FRESH                     gpu

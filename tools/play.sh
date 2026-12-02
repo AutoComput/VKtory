@@ -33,16 +33,9 @@ case "$VKTORY_CONSOLE" in
 esac
 export VKTORY_CONSOLE
 
-D=$VKTORY_RUNS/$(date +%Y%m%d-%H%M%S)
-mkdir -p "$D"
-if [ -n "${VKTORY_SAVE:-}" ]; then
-    # The saves from before go to a copy named after this run, put back when the run ends and then
-    # dropped; a run killed before that leaves the copy (save.sh list) instead of losing the saves.
-    BEFORE=before-run-$(basename "$D")
-    "$VKTORY_ROOT/tools/save.sh" backup "$BEFORE"
-    trap '"$VKTORY_ROOT/tools/save.sh" restore "$BEFORE" && rm -rf "${VKTORY_DATA:?}/saves-backup/$BEFORE"' EXIT
-    "$VKTORY_ROOT/tools/save.sh" restore "$VKTORY_SAVE"
-fi
+mkdir -p -- "$VKTORY_RUNS"
+# Concurrent launches must never share logs, input commands, or a save backup name.
+D=$(mktemp -d -- "$VKTORY_RUNS/$(date +%Y%m%d-%H%M%S)-XXXXXX")
 printf '%s\n' "$VKTORY_CONSOLE" > "$D/console.txt"
 cat "$B/commit.txt" > "$D/build.txt" 2>/dev/null || true
 
@@ -87,14 +80,29 @@ run() {
     return "$rc"
 }
 
+# The backup, title run and restore share one GPU lock. The subshell keeps the
+# restore trap inside that lock and retains the backup if a restore fails.
+run_with_save() (
+    if [ -n "${VKTORY_SAVE:-}" ]; then
+        before=before-run-$(basename "$D")-$$
+        "$VKTORY_ROOT/tools/save.sh" backup "$before" || exit $?
+        trap '"$VKTORY_ROOT/tools/save.sh" restore "$before" || exit 1; rm -rf "${VKTORY_DATA:?}/saves-backup/$before" || exit 1' EXIT
+        "$VKTORY_ROOT/tools/save.sh" restore "$VKTORY_SAVE" || exit $?
+    fi
+    run
+)
+
 echo "run folder $D (build $(cat "$B/commit.txt" 2>/dev/null || echo '?'))"
 rc=0
 if [ "${VKTORY_LOCK:-0}" = 1 ]; then
     export -f run autopress
-    export B D
-    "$VKTORY_ROOT/tools/lock.sh" gpu play bash -c run || rc=$?
+    export -f run_with_save
+    # The lock runs the exported functions in a fresh shell. Keep the resolved
+    # launcher path and options even when they came from the sourced config.
+    export B D VKTORY_ROOT VKTORY_SAVE RUN_SECS AUTOPRESS
+    "$VKTORY_ROOT/tools/lock.sh" gpu play bash -c run_with_save || rc=$?
 else
-    run || rc=$?
+    run_with_save || rc=$?
 fi
 # Loud errors (AGENTS.md rule 9) of this run, each with its owner (a docs/TASKS.md item, or an open issue when
 # GH_TOKEN is set and LOUD_ISSUES=1): <run>/loud.txt. A kind printed as UNKNOWN has no owner: open an issue.

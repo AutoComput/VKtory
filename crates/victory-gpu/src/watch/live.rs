@@ -109,9 +109,22 @@ pub(crate) static LIVE_NOT_TITLE: std::sync::atomic::AtomicU64 = std::sync::atom
 /// whole run failed across their views, its block-by-block retry made all 32 blocks read-only, and
 /// the thread owning the upper stack faulted at once in Wine's syscall dispatcher writing its
 /// syscall frame (docs/learnings/wine-unixlib.md, "Live guards on Wine thread stacks").
-fn live_title_block(b: usize) -> bool {
-    if is_view(b * BLOCK, (b + 1) * BLOCK) {
+///
+/// Memory the runtime gave the title is answered from its own record ([`super::title_owns`], umem's
+/// ranges) without asking Windows: a `VirtualQuery` costs ~100 us under Wine's `virtual_mutex`, and asking
+/// it for every guarded block (re-guarded thousands of times a second while the world streams in) was the
+/// slowdown on #171. Anything else is asked once ([`is_view`]: a view mapped some other way); a block found
+/// no title memory is noted (`Guards::not_title`) until the runtime gives the title memory there.
+fn live_title_block(g: &mut Guards, b: usize) -> bool {
+    let (from, to) = (b * BLOCK, (b + 1) * BLOCK);
+    if super::title_owns(from, to) || umem_has(from) {
         return true;
+    }
+    if !g.not_title.contains(&b) {
+        if is_view(from, to) {
+            return true;
+        }
+        g.not_title.insert(b);
     }
     let n = LIVE_NOT_TITLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if n < 16 {
@@ -146,11 +159,19 @@ fn live_protect(
     blocks: impl Iterator<Item = usize>,
 ) -> (Vec<usize>, Vec<usize>) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
-    let busy = |b: usize| g.kernel.iter().chain(&g.changing).any(|&(from, to)| from <= b && b < to);
     let asked: Vec<usize> = blocks.collect();
-    let held_off: Vec<usize> = asked.iter().copied().filter(|&b| !g.protected.contains(b) && busy(b)).collect();
-    let todo: Vec<usize> =
-        asked.iter().copied().filter(|&b| !g.protected.contains(b) && !busy(b) && live_title_block(b)).collect();
+    let mut held_off: Vec<usize> = Vec::new();
+    let mut todo: Vec<usize> = Vec::with_capacity(asked.len());
+    for &b in &asked {
+        if g.protected.contains(b) {
+            continue;
+        }
+        if g.kernel.iter().chain(&g.changing).any(|&(from, to)| from <= b && b < to) {
+            held_off.push(b);
+        } else if live_title_block(g, b) {
+            todo.push(b);
+        }
+    }
     let set = |from: usize, to: usize| {
         if super::gpu_only_blocks(from, to) {
             return true;
@@ -472,8 +493,12 @@ mod tests {
             MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize
         };
         assert_ne!(view, 0);
+        // SAFETY: a fresh private allocation of one block the runtime is told it gave the title, freed at the end.
+        let given = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(given, 0);
+        title_memory_allocated(given, BLOCK);
         let refused = LIVE_NOT_TITLE.load(Relaxed);
-        let blocks = [private / BLOCK, private / BLOCK + 1, view / BLOCK, view / BLOCK + 1];
+        let blocks = [private / BLOCK, private / BLOCK + 1, view / BLOCK, view / BLOCK + 1, given / BLOCK];
         {
             let mut g = guards();
             let mut l = live();
@@ -487,12 +512,18 @@ mod tests {
         unsafe { ((private + BLOCK + 8) as *mut u8).write_volatile(1) };
         assert_eq!(protection(view), PAGE_READONLY);
         assert_eq!(protection(view + BLOCK), PAGE_READONLY);
+        // Private memory the title was given is title memory, guarded without asking Windows.
+        assert_eq!(protection(given), PAGE_READONLY);
+        // Memory found no title memory is noted, so the next guarding does not ask Windows again.
+        assert!(guards().not_title.contains(&(private / BLOCK)));
+        title_memory_freed(given, 0);
         // Before the view goes, as the runtime does: the address may be another test's the moment it is free.
         title_memory_unmapping(view, 2 * BLOCK);
         // SAFETY: our view and our allocation.
         unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ });
             VirtualFree(private as *mut _, 0, MEM_RELEASE);
+            VirtualFree(given as *mut _, 0, MEM_RELEASE);
         }
     }
 

@@ -206,7 +206,7 @@ impl VulkanBackend {
     /// A buffer view is written into slot `index` (`write_buffer`, `write_structure_view`): kind 0
     /// read, 1 unordered, 3 structure; `cbv` a constant view.
     pub(crate) fn opmem_slot(&mut self, index: u32, kind: u32, cbv: bool, addr: u64, len: u64) {
-        let copy = kind != 3 && addr != 0 && !addr.is_multiple_of(self.view_align());
+        let copy = kind != 3 && addr != 0 && !addr.is_multiple_of(self.view_align(cbv));
         let kind = if cbv { 2 } else { kind.min(3) as u8 };
         with(|st| st.slots.insert(index, SlotView { kind, addr, len, copy }));
     }

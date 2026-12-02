@@ -80,7 +80,8 @@ impl Harness {
 impl Drop for Harness {
     fn drop(&mut self) {
         unsafe {
-            self.mem.device().device_wait_idle().ok();
+            // Our queue only (rule 35): a bind sender thread may be on its own.
+            self.mem.device().queue_wait_idle(self.queue).ok();
             self.mem.device().destroy_command_pool(self.pool, None);
         }
     }

@@ -14,30 +14,37 @@ kind=${1:?usage: lock.sh build|gpu <label> <command...>}
 label=${2:?usage: lock.sh build|gpu <label> <command...>}
 shift 2
 DIR=${VKTORY_LOCK_DIR:-${XDG_RUNTIME_DIR:-/tmp}/vktory-lock}
-mkdir -p "$DIR"
+mkdir -p "$DIR" || exit 1
 
 take() { # take <fd> <name>
-    local fd=$1 name=$2
-    eval "exec $fd>\"$DIR/$name.lock\""
-    if ! flock --nonblock "$fd"; then
+    local fd=$1 name=$2 status=0
+    # Only the internal descriptor number is interpolated into the command.
+    eval 'exec '"$fd"'>"$DIR/$name.lock"' || return 1
+    flock --nonblock --conflict-exit-code 75 "$fd" || status=$?
+    if [ "$status" = 75 ]; then
         echo "lock.sh: waiting for the $name lock, held by: $(cat "$DIR/$name.holder" 2>/dev/null)" >&2
-        flock "$fd"
+        flock "$fd" || return 1
+    elif [ "$status" != 0 ]; then
+        return "$status"
     fi
     echo "$label pid=$$ since=$(date -Is)" > "$DIR/$name.holder"
 }
 
 case "$kind" in
 build)
-    take 9 build
+    take 9 build || exit $?
     nice -n 19 ionice -c3 "$@" 9>&-
     status=$?
     : > "$DIR/build.holder"
     exit "$status"
     ;;
 gpu)
-    take 9 gpu
+    take 9 gpu || exit $?
     if [ "${MEASURE:-0}" = 1 ]; then
-        take 8 build
+        if ! take 8 build; then
+            : > "$DIR/gpu.holder"
+            exit 1
+        fi
     fi
     "$@" 9>&- 8>&-
     status=$?

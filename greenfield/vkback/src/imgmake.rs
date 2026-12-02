@@ -19,6 +19,12 @@ pub(crate) const LINEAR_SKIP_REASONS: [&str; 18] = [
 pub(crate) struct InPlace {
     pub(crate) made: u64,
     pub(crate) skips: [u64; LINEAR_SKIP_REASONS.len()],
+    /// Handle -> title address, row pitch, byte length, width, height for images bound in place.
+    pub(crate) layouts: std::collections::HashMap<vk::Image, (u64, u64, u64, u32, u32)>,
+    /// A texcheck readback waiting for its timeline serial (no renderer-thread wait).
+    pub(crate) texcheck: crate::texcheck::InPlacePending,
+    /// SRVs of console-linear textures with mips: views naming one level vs several.
+    pub(crate) mip_views: (u64, u64),
 }
 
 impl VulkanBackend {
@@ -31,7 +37,8 @@ impl VulkanBackend {
             let made = self.make_linear_in_place(desc, k)?;
             self.pf("img:  linear in place (try)", t0);
             if let Some(img) = made {
-                self.tex_in_place.made += 1; self.arena.made(img.image, self.serial);
+                self.tex_in_place.made += 1;
+                self.arena.made(img.image, self.serial);
                 return Ok(img);
             }
         }
@@ -306,6 +313,7 @@ impl VulkanBackend {
                 return Err(e);
             }
             self.count_tiling(&info);
+            self.tex_in_place.layouts.insert(image, (address, pitch, pitch * u64::from(h), w, h));
             // The memory is umem's: never freed with the image (a null memory frees nothing).
             Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers: 1, mips: 1, depth: false, base: 0 }))
         }

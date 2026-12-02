@@ -25,6 +25,12 @@ reports the title's top-level window).
 
 ## How it works
 
+- **X11 event tests:** `real_events_decode` uses events and errors from an X server. A set
+  `DISPLAY` can still point to a server the process cannot reach, and headless CI needs a
+  server of its own to exercise the test. The CI job starts Xvfb for this check. To run it
+  locally with Xvfb and xauth installed, run from `greenfield/`:
+  `xvfb-run -a cargo test -p vkback --lib --locked present::xcb::tests::real_events_decode -- --ignored --exact`.
+
 - **winex11 keeps each HWND's X window in the window property `__wine_x11_whole_window`.**
   *Solid* (Proton experimental_11.0 winex11 window.c `whole_window_prop`, set in
   `create_whole_window` and removed in `destroy_whole_window`; the string is in Proton

@@ -56,6 +56,11 @@ noted). Status is *solid* unless marked.
   Dispatch record `[0x45495676, …]` (a descriptor tag read as args) clamped only
   per axis still launched ~10^9 groups and reset the GPU; add a product limit
   (we use 2^21 groups).
+- **Offset alignment is per descriptor type** (2026-12-01). `view_align` took the larger of the
+  storage and the uniform minimum for every view. Where they differ (NVIDIA 620.73: 16 and 64;
+  RADV: 4 and 4) nearly every storage view then counted as off its alignment and went to an exact
+  copy (exact.rs): 16,300 views were null for lack of room in one window of the log. A storage
+  view is checked against the storage minimum now, a CBV (binding 6 and its raw twin) against both.
 
 ## Replay mechanics
 

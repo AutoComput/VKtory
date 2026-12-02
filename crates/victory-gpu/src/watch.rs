@@ -801,6 +801,7 @@ fn told(block: usize) -> bool {
 /// page comes to be there but by a view mapped (or memory allocated) in its
 /// place, which the runtime tells of.
 pub fn title_placeholder_reserved(at: usize, len: usize) {
+    title_memory_given(at, len);
     if len == 0 || !holes_told() {
         return;
     }
@@ -860,6 +861,7 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    title_memory_given(at, len);
     if len == 0 || !known_holes() {
         return;
     }
@@ -1071,6 +1073,9 @@ struct Guards {
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
     foreign: BTreeSet<usize>,
+    /// Blocks the live guards asked Windows about and found no title memory (`live_title_block`), until
+    /// the runtime gives the title memory there (`title_memory_given`): asked once, not per guarding.
+    not_title: BTreeSet<usize>,
     /// Blocks (first, past the last) the kernel writes now
     /// ([`kernel_writing`]), and blocks the runtime has unmapped in a change
     /// not yet done ([`title_memory_unmapping`]). Not in the sets above, and
@@ -1170,6 +1175,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     absent: Blocks::new(),
     held: Blocks::new(),
     foreign: BTreeSet::new(),
+    not_title: BTreeSet::new(),
     kernel: Vec::new(),
     changing: Vec::new(),
     aliased: Blocks::new(),
@@ -2213,6 +2219,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    title_released(at, len);
     if holes_told() {
         let first = at / BLOCK;
         let last = match len {
@@ -2252,26 +2259,6 @@ pub fn title_memory_freed(at: usize, len: usize) {
     open(&mut g, at, end * BLOCK);
 }
 
-/// The end of the allocation at `at`, if `inside` lies in it; else `at`.
-fn allocation_end(at: usize, inside: usize) -> usize {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
-    let ask = |address: usize| {
-        // SAFETY: plain data filled in by the query.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
-        (n != 0 && info.AllocationBase as usize == at)
-            .then(|| (info.BaseAddress as usize).saturating_add(info.RegionSize))
-    };
-    let mut end = at;
-    let mut next = ask(inside.max(at));
-    while let Some(to) = next {
-        end = to;
-        next = ask(to);
-    }
-    end
-}
-
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static, Guards> {
@@ -2306,7 +2293,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
 mod umemranges;
 pub use umemranges::{title_gpu_only_mapped, title_umem_mapped};
 pub(crate) use umemranges::gpu_only_blocks;
-use umemranges::{umem_has, umem_overlaps};
+use umemranges::{allocation_end, title_memory_given, title_owns, title_released, umem_has, umem_overlaps};
 mod live;
 use live::{live_note, live_reopen};
 pub(crate) use live::{live_guard, live_take_written, reports_line};
@@ -2376,8 +2363,6 @@ pub(crate) fn install() {
                 g.opened(block);
                 drop(g);
                 live::fault_opened(());
-                // Renderer port #2's fallback says who wrote a block of the heap.
-                crate::port_descriptors::faulted(at, r.ExceptionAddress as usize);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         }

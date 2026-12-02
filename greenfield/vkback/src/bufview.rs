@@ -28,13 +28,13 @@ impl VulkanBackend {
         // form read null with the slot).
         let at = base + off;
         let kind = if srv { 0 } else { 1 };
-        if typed && !at.is_multiple_of(self.texel_align()) && at.is_multiple_of(self.view_align()) {
+        if typed && !at.is_multiple_of(self.texel_align()) && at.is_multiple_of(self.view_align(false)) {
             // A texel form off its alignment gets an exact copy, only where the view itself is
             // located: found now, not aside.
             if self.write_buffer(index, slot_addr, kind, at, len, entry, false, true, None, true) {
                 self.exact_texel(index, srv, format);
             }
-        } else if !self.write_buffer(index, slot_addr, kind, at, len, entry, false, true, typed.then_some((srv, format)), false) && typed && !at.is_multiple_of(self.view_align()) {
+        } else if !self.write_buffer(index, slot_addr, kind, at, len, entry, false, true, typed.then_some((srv, format)), false) && typed && !at.is_multiple_of(self.view_align(false)) {
             self.exact_texel(index, srv, format);
         }
     }
@@ -120,7 +120,7 @@ impl VulkanBackend {
         // byte (a buffer descriptor's base is a byte address): it gets a copy of its bytes, copied
         // before every op that reads it, an unordered one written back where changed
         // (`exact_view`); over no title memory it is null.
-        if !addr.is_multiple_of(self.view_align()) {
+        if !addr.is_multiple_of(self.view_align(cbv)) {
             stride_now(self);
             self.write_null_slot(index);
             if u64::from(index) >= SLOT_STRIDES_COUNT {
@@ -146,11 +146,11 @@ impl VulkanBackend {
         made == descjob::Located::Yes
     }
 
-    /// Offset alignment of a storage or uniform buffer view (a CBV is both: binding 6 and its raw
-    /// twin; with `layout::cbv_ssbo` both are storage buffers). RADV: 4.
-    pub(crate) fn view_align(&self) -> u64 {
+    /// Offset alignment of a storage buffer view, of a uniform one too for a CBV (binding 6 and its
+    /// raw twin; with `layout::cbv_ssbo` both are storage buffers). RADV: 4. NVIDIA: 16 and 64.
+    pub(crate) fn view_align(&self, cbv: bool) -> u64 {
         let l = &self.d.limits;
-        let constants = if crate::layout::cbv_ssbo() { 0 } else { l.min_uniform_buffer_offset_alignment };
+        let constants = if cbv && !crate::layout::cbv_ssbo() { l.min_uniform_buffer_offset_alignment } else { 4 };
         l.min_storage_buffer_offset_alignment.max(constants).max(4)
     }
 

@@ -690,13 +690,20 @@ extern "system" fn initialize_async(
         Provider::open(&saves, config.as_deref()).map(|p| xasync::bytes(give(p)))
     };
     let outcome = result.as_ref().err().copied().unwrap_or(S_OK);
+    let queue = queue_of(block);
     let hr = xasync::finished_with(block, (&raw const INIT).cast(), result);
-    call.end(hr, format_args!("config={config:?} outcome={:#010x} queue={}", outcome as u32, queue_of(block)))
+    call.end(hr, format_args!("config={config:?} outcome={:#010x} queue={queue}", outcome as u32))
 }
 
-/// The block's queue, for the save log.
+/// The block's queue, for the save log. Call it before the block is completed (`finished`,
+/// `finished_with`, `pending_with`): once completed, the title may take the result on another
+/// thread and free or reuse the block (docs/learnings/save.md, "The save log reads the block
+/// before completing it").
 fn queue_of(block: *const AsyncBlock) -> String {
-    // SAFETY: the title's block, valid during the call that passed it.
+    // SAFETY: the title's block, valid during the call that passed it until that call completes
+    // it; every caller reads it before completing. Its queue handle (null: the process queue) is
+    // one the title has not closed while it starts a call on it, so `describe_queue`'s temporary
+    // reference to it is taken and dropped while it is open.
     unsafe { block.as_ref() }.map_or("no block".into(), |b| xasync::describe_queue(b.queue))
 }
 extern "system" fn initialize_result(
@@ -721,8 +728,9 @@ extern "system" fn quota_async(
         .ok_or(E_INVALIDARG)
         .map(|p| p.remaining() as i64);
     let left = result.ok();
+    let queue = queue_of(block);
     let hr = xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), result.map(xasync::bytes));
-    call.end(hr, format_args!("left={left:?} queue={}", queue_of(block)))
+    call.end(hr, format_args!("left={left:?} queue={queue}"))
 }
 extern "system" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) -> HRESULT {
     let call = savelog::start("GetRemainingQuotaResult");
@@ -738,8 +746,9 @@ extern "system" fn delete_async(
     let call = savelog::start("DeleteContainerAsync");
     let name = text(name);
     let outcome = delete_named(provider, name.as_deref());
+    let queue = queue_of(block);
     let hr = xasync::finished(block, (&raw const DELETE).cast(), outcome);
-    call.end(hr, format_args!("container={name:?} outcome={:#010x} queue={}", outcome as u32, queue_of(block)))
+    call.end(hr, format_args!("container={name:?} outcome={:#010x} queue={queue}", outcome as u32))
 }
 
 /// Deletes container `name` of `provider`, checking both.
@@ -896,8 +905,9 @@ extern "system" fn read_async(
     };
     let outcome = result.as_ref().err().copied().unwrap_or(S_OK);
     let name = get(container).map(|c| c.name.clone());
+    let queue = queue_of(block);
     let hr = xasync::finished_with(block, (&raw const READ).cast(), result);
-    call.end(hr, format_args!("container={name:?} blobs={seen} outcome={:#010x} queue={}", outcome as u32, queue_of(block)))
+    call.end(hr, format_args!("container={name:?} blobs={seen} outcome={:#010x} queue={queue}", outcome as u32))
 }
 extern "system" fn read_result(
     _: This,
@@ -1017,9 +1027,10 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
     let call = savelog::start("SubmitUpdateAsync");
     let detail = update_detail(update);
+    let queue = queue_of(block);
     let Some(u) = get(update).cloned() else {
         let hr = xasync::finished(block, (&raw const SUBMIT).cast(), E_INVALIDARG);
-        call.end(hr, format_args!("{detail} outcome={:#010x} queue={}", E_INVALIDARG as u32, queue_of(block)));
+        call.end(hr, format_args!("{detail} outcome={:#010x} queue={queue}", E_INVALIDARG as u32));
         return hr;
     };
     // The title's thread is not blocked on the writes and fsync: the submit runs on a thread of
@@ -1034,7 +1045,7 @@ extern "system" fn submit_async(_: This, update: *const Update, block: *mut Asyn
         done.end(outcome, format_args!("{done_detail} outcome={:#010x}", outcome as u32));
         if outcome < 0 { Err(outcome) } else { Ok(Vec::new()) }
     });
-    call.end(hr, format_args!("{detail} pending queue={}", queue_of(block)))
+    call.end(hr, format_args!("{detail} pending queue={queue}"))
 }
 
 /// A submit's place in the order the title made the calls: the next submit runs only after
@@ -1640,5 +1651,29 @@ mod tests {
         assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
         assert!(slot.join("v1").join("0").is_file());
         assert!(!slot.join("v2").exists());
+    }
+
+    /// Once an async call is completed the block is the title's again: it may
+    /// take the result on another thread and reuse the block before our call
+    /// returns. A completion routine that runs at once (an immediate
+    /// completion port) stands in for that and writes a stale queue handle
+    /// into the block, as a reused block held in a run that crashed in
+    /// `queue_of` (2026-12-01). The save log must have read the queue before.
+    #[test]
+    fn the_save_log_reads_the_queue_before_completing() {
+        extern "system" fn reuse(block: *mut AsyncBlock) {
+            // SAFETY: the test's block, alive for the whole call; xasync took
+            // its queue when the call began and does not read it again.
+            unsafe { (*block).queue = 0x1400 as *const xasync::Queue };
+        }
+        let mut queue = std::ptr::null();
+        // Work and completion ports both immediate (mode 3).
+        assert_eq!(xasync::XTaskQueueCreate(3, 3, &mut queue), S_OK);
+        let mut b = AsyncBlock { queue, callback: Some(reuse), ..block() };
+        let hr = quota_async(std::ptr::null(), std::ptr::null(), &mut b);
+        assert_eq!(hr, S_OK);
+        // The routine ran inside the call, and the call is still here.
+        assert_eq!(b.queue, 0x1400 as *const xasync::Queue);
+        xasync::XTaskQueueCloseHandle(queue);
     }
 }

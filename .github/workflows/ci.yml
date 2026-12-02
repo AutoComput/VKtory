@@ -2,7 +2,7 @@ name: CI
 
 # What the project ships, on Linux: the build a run uses
 # (tools/build.sh: the PE via cargo-xwin, vkback-unix, vk-store, translate-dir, rect-gs), clippy
-# without warnings in every workspace, and the native tests. No GPU: the tests here need none.
+# without warnings in every workspace, and the native tests. The X11 check uses Xvfb and needs no GPU.
 
 on:
   pull_request:
@@ -32,7 +32,7 @@ jobs:
       - name: System packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends glslc clang lld llvm
+          sudo apt-get install -y --no-install-recommends glslc clang lld llvm xvfb xauth libxcb1
 
       # The version, target and components pinned in rust-toolchain.toml.
       - name: Rust
@@ -85,3 +85,6 @@ jobs:
         run: |
           cargo test -p umem -p frame -p vkback --lib --locked
           cargo test -p vkback --test policy --locked
+      - name: Tests, X11 events
+        working-directory: greenfield
+        run: xvfb-run -a cargo test -p vkback --lib --locked present::xcb::tests::real_events_decode -- --ignored --exact

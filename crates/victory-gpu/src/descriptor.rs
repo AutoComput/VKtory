@@ -122,8 +122,6 @@ fn mirror(handle: u64) {
     let Some(index) = heap.index(handle) else {
         return;
     };
-    // Renderer port #2: its record is looked at again with the title's own.
-    crate::port_descriptors::mark(handle);
     // To vkback now.
     #[cfg(windows)]
     if let Some(sent) = &heap.sent {
@@ -144,7 +142,6 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
-        crate::port_descriptors::let_go(self.start);
     }
 }
 
@@ -587,11 +584,6 @@ pub(crate) extern "system" fn create_heap(
     #[cfg(windows)]
     if heap.sent.is_some() && placed && heap.written.is_none() {
         tracing::warn!(start = format_args!("{start:#x}"), size, "standalone: a placed shader-visible heap without a write watch; records the title copies in are not sent to vkback");
-    }
-    // Renderer port #2: the title's own stores tell this heap's slots.
-    #[cfg(windows)]
-    if placed && visible && desc.kind == VIEWS_KIND {
-        crate::port_descriptors::adopt(start, desc.count);
     }
     #[cfg(windows)]
     if visible {

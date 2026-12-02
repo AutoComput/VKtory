@@ -67,12 +67,31 @@ impl Live {
 
     fn slot_reads_inner(&mut self, slots: &[SlotRead], seq: u64) {
         self.ev_counts[4] += slots.len() as u64;
+        // The descriptor words the GPU reads at this Execute: a remap changing that page is the
+        // own-queue race the map-order counter was missing (PR #128's follow-up). One lock for all.
+        crate::maporder::check_all(slots.iter().filter(|r| r.addr & DEDUPED == 0).map(|r| r.addr), 12, crate::maporder::SLOT);
         let (ps, pe) = self.be.primary_view_heap();
         self.slot_cache.set_primary(ps, pe);
         let tracing = self.trace.is_some();
         let index_slots = self.be.index_slots;
         let (mut hits, mut not_view, mut written) = (0u64, 0u64, 0u64);
+        // TASKS "Descriptors read at record time": off by default; with the switch, compare the
+        // words the PE recorded with what title memory holds when the renderer executes the list.
+        // Owner vkback (greenfield/main); reason: decide whether snapshotting differs from the console;
+        // remove once the answer is recorded (rule 2, probe).
+        static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let check = *CHECK.get_or_init(|| crate::envc!("VKB_DESC_REWRITE_CHECK").is_ok());
         for r in slots {
+            if check {
+                let mut now = [0u8; 12];
+                if peek_small(r.addr, &mut now) {
+                    super::DESC_REWRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let w: [u32; 3] = std::array::from_fn(|i| u32::from_le_bytes(now[4 * i..4 * i + 4].try_into().unwrap()));
+                    if w != r.words {
+                        super::DESC_REWRITES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
             let known_index = if !tracing && r.addr >= ps && r.addr < pe && (r.addr & 31) == 0 {
                 let index = ((r.addr - ps) >> 5) as u32;
                 if let Some(cached) = self.slot_cache.primary_slot_mut(index)
@@ -146,6 +165,18 @@ impl Live {
                     for res in v.resources() {
                         if res != 0 && !self.known.contains(&res) {
                             ensure_obj(&self.objects, &mut self.known, &mut self.created, &mut self.stats, &mut self.be, res, seq);
+                        }
+                        // TASKS "Destroy order": a list that runs after the GONE event must not read a
+                        // slot naming the old object. Count it with the age so a stale record the shader
+                        // never samples can be told from a destroy applied ahead of an earlier list.
+                        if res != 0
+                            && self.objects.get(res, seq).is_none()
+                            && let Some(gone) = self.objects.latest(res).and_then(|o| o.gone)
+                        {
+                            self.stats.destroyed_slot_reads += 1;
+                            self.be.note("slot read names a resource destroyed before this list", || {
+                                format!("res {res:#x} gone at {gone}, read at {seq} ({} events earlier)", seq.saturating_sub(gone))
+                            });
                         }
                     }
                     true

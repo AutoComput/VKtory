@@ -108,15 +108,16 @@ const C_UNKNOWN: usize = 8;
 /// Reads into pages of a remap under way (`check`), by the path that resolved the address:
 /// memory-copy source, memory-copy destination, texture fill, other title spans (`TitleMemory::locate_span`:
 /// buffer views and arguments through `span`, landings, exact copies, write-backs), descriptor write.
-/// The index slots read at Execute do not go through `check`: they are not counted here.
-/// Splitting by path is the first step toward the queue split (rule 32): it says which work races
-/// with a remap before the queue identity is threaded through the protocol.
-pub static INFLIGHT_READS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// The index slots read at Execute now go through `check` too (the words the GPU reads at that
+/// Execute). Splitting by path is the first step toward the queue split (rule 32): it says which work
+/// races with a remap before the queue identity is threaded through the protocol.
+pub static INFLIGHT_READS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 pub const COPY_SRC: usize = 0;
 pub const COPY_DST: usize = 1;
 pub const FILL: usize = 2;
 pub const SPAN: usize = 3;
 pub const DESC: usize = 4;
+pub const SLOT: usize = 5;
 
 /// How long the renderer waits for one remap before it goes on without it (loud: rule 32). A remap
 /// takes 0.1-50 ms; seconds mean the remapper is stuck (or blocked behind the renderer).
@@ -313,6 +314,26 @@ pub fn check(address: u64, len: u64, site: usize) {
     }
 }
 
+/// [`check`] for many reads under one lock (the index slots of an Execute: one lock per slot would
+/// run hundreds of thousands of times a frame while a remap is under way).
+pub fn check_all(addresses: impl Iterator<Item = u64>, len: u64, site: usize) {
+    if AHEAD_PAGES.load(Relaxed) == 0 {
+        return;
+    }
+    let s = lock();
+    let (mut reads, mut pages, mut inflight) = (0u64, 0u64, 0u64);
+    for address in addresses.filter(|&a| a != 0) {
+        let (first, end) = (address / PAGE, (address + len.max(1)).div_ceil(PAGE));
+        let n = s.ahead.range(first..end).count() as u64;
+        reads += u64::from(n > 0);
+        pages += n;
+        inflight += u64::from(s.inflight.range(first..end).next().is_some());
+    }
+    COUNTS[C_READS].fetch_add(reads, Relaxed);
+    COUNTS[C_READ_PAGES].fetch_add(pages, Relaxed);
+    INFLIGHT_READS[site].fetch_add(inflight, Relaxed);
+}
+
 /// The stats line's part.
 pub fn report() -> String {
     let c = |i: usize| COUNTS[i].load(Relaxed);
@@ -322,7 +343,7 @@ pub fn report() -> String {
     };
     let released = c(C_RELEASED);
     format!(
-        "page mappings: applied ahead of their queue position {} ({} pages), reads of pages mapped from the future {} ({} pages); deferred remaps released {} (release to done {:.1} ms total, {:.2} ms each, longest {:.1} ms, over 50 ms {}: only their queue waits; renderer blocked on one at a present {:.1} ms, longest {:.1} ms, given up {}; reads while a remap was under way {}), registered not reached {} (deferred {}), reached but never registered {}; inflight by path: copy-src {}, copy-dst {}, fill {}, other spans {}, descriptor {})",
+        "page mappings: applied ahead of their queue position {} ({} pages), reads of pages mapped from the future {} ({} pages); deferred remaps released {} (release to done {:.1} ms total, {:.2} ms each, longest {:.1} ms, over 50 ms {}: only their queue waits; renderer blocked on one at a present {:.1} ms, longest {:.1} ms, given up {}; reads while a remap was under way {}), registered not reached {} (deferred {}), reached but never registered {}; inflight by path: copy-src {}, copy-dst {}, fill {}, other spans {}, descriptor {}, slot {})",
         c(C_AHEAD),
         c(C_AHEAD_PAGES),
         c(C_READS),
@@ -344,6 +365,7 @@ pub fn report() -> String {
         INFLIGHT_READS[FILL].load(Relaxed),
         INFLIGHT_READS[SPAN].load(Relaxed),
         INFLIGHT_READS[DESC].load(Relaxed),
+        INFLIGHT_READS[SLOT].load(Relaxed),
     )
 }
 

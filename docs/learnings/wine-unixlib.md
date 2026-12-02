@@ -95,3 +95,10 @@ machine named in README.md.
   stacks `rw-p` throughout, no core.
 - Open: why the title names addresses below its first umem mapping, and whether the title window
   should be reserved before Wine makes its first threads, so no Wine allocation can land in it.
+- Cost (2026-12-02, *solid*: #171, A B B A): asking `is_view` per guarded block halved the world fps on an
+  RX 9070 XT (boat start 13.5/14.2 fps vs 25.0/26.4 without it). Under Wine a `VirtualQuery` walks the region's
+  page bytes to its end with `virtual_mutex` held (~100 us; Flezzonkeys' trace, TheRifai's counter #219), and
+  every thread that touches memory waits on that mutex. Blocks are guarded again thousands of times a second
+  while the world streams in. The guards now keep what the runtime gave the title (`title_owns`,
+  watch/umemranges.rs) and ask Windows at most once per other block. Rule of thumb: no `VirtualQuery` (or any
+  call into Wine's virtual memory code) on a per-block or per-draw path.

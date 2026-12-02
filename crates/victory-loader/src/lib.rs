@@ -25,7 +25,6 @@
 mod console_insn;
 mod crash;
 #[cfg(windows)]
-pub mod descriptor_sites;
 #[cfg(windows)]
 mod hooks;
 pub mod prepare;

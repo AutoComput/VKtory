@@ -26,7 +26,38 @@ saves_dir() {
     printf '%s\n' "${found[0]}"
 }
 
-need_name() { [ -n "$NAME" ] || { echo "save.sh $OP <name>" >&2; exit 2; }; }
+need_name() {
+    case "$NAME" in
+        ""|.|..|*/*) echo "save.sh $OP needs a single save name" >&2; exit 2 ;;
+    esac
+}
+
+# Keep the previous copy until the replacement has been staged and installed.
+import_save() (
+    local src=$1 dest=$BACKUPS/$NAME work
+    work=$(mktemp -d -- "$BACKUPS/.import-XXXXXX")
+    cleanup_import() {
+        if [ -e "$work/previous" ] || [ -L "$work/previous" ]; then
+            if [ -e "$dest" ] || [ -L "$dest" ] || ! mv -T -- "$work/previous" "$dest"; then
+                echo "previous save retained at $work/previous" >&2
+                return
+            fi
+        fi
+        rm -rf -- "$work"
+    }
+    trap cleanup_import EXIT
+    mkdir -- "$work/new"
+    if [ -d "$src" ]; then
+        cp -a -- "$src"/. "$work/new"/
+    else
+        unzip -q "$src" -d "$work/new"
+    fi
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        mv -T -- "$dest" "$work/previous"
+    fi
+    mv -T -- "$work/new" "$dest"
+    rm -rf -- "$work/previous"
+)
 
 case "$OP" in
     backup)
@@ -50,13 +81,7 @@ case "$OP" in
         SRC=${3:?save.sh add <name> <zip-or-dir>}
         need "$SRC" "the save to add"
         mkdir -p "$BACKUPS"
-        rm -rf "${BACKUPS:?}/$NAME"
-        mkdir "$BACKUPS/$NAME"
-        if [ -d "$SRC" ]; then
-            cp -a "$SRC"/. "$BACKUPS/$NAME"/
-        else
-            unzip -q "$SRC" -d "$BACKUPS/$NAME"
-        fi
+        import_save "$SRC"
         echo "stored $SRC as $NAME (use it with save.sh restore $NAME or VKTORY_SAVE=$NAME)"
         ;;
     list)

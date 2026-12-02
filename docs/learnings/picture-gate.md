@@ -139,7 +139,7 @@ Facts read in the code (VIctory-gf-waves64, 906f0a60 = greenfield/main + 2):
   msvcp140*, ...). QueryPerformanceCounter, GetTickCount(64), GetSystemTime*AsFileTime, timeGetTime, the interrupt
   time calls, Sleep and every Wait* are Wine's.
 - There is already one place where passed-through imports are replaced by name: `HostPolicy::resolve`
-  (host.rs:76-97) calls `titlewrite::import`, `port_descriptors::import` and, in the diagnostics build,
+  (host.rs:76-97) calls `titlewrite::import` and, in the diagnostics build,
   `timeline::import` (crates/victory-gpu/src/timeline/hooks.rs:256: wraps Sleep(Ex), WaitFor*, WaitOnAddress,
   SleepConditionVariable*, locks). A title `GetProcAddress` goes past it (modules/kernel.rs:153-200 `host_override`
   asks only the registry).

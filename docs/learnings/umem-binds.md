@@ -160,3 +160,14 @@
   Needs the free-list suballocation split from the chunk creation (make outside, retry the suballocation inside).
 - Both unmeasured in the game (no GPU runs while the maintainer played): ABBA q/p (pool chunks) and p/r (send outside),
   `<scratch>/stream4/ab.sh`.
+
+## The test harness idled the device under the bind sender (2026-12-02)
+
+- `tests/common` ended each test with `vkDeviceWaitIdle` while the bind sender thread could be in
+  `vkQueueBindSparse` on its own queue (rule 35: that call needs every queue of the device). On
+  NVIDIA's driver (620.73, RTX 5080; the bind queue is in another family than the harness's)
+  `bind_wait_covers_flushes_with_the_sender_thread`, run alone, then hung in `Drop for Memory` in
+  6 of 200 runs, each with an Xid 32 for the process; with `vkQueueWaitIdle` on the harness's own
+  queue in 0 of 200, and `bind_wait_covers_flushes_sent_by_other_threads` in 0 of 200.
+- *Inconclusive:* the second test (no sender thread) had hung in 2 of 200 runs on an earlier day;
+  with the old harness it did not in 300 runs now.

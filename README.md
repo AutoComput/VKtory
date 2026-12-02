@@ -169,6 +169,12 @@ support, and do it in your own fork. Once you have something that works and is m
 and we talk about merging it. Issues are for bugs you can show and findings you measured, not for asking
 whether something would be accepted. How to write a bug report: [docs/bug-reports.md](docs/bug-reports.md).
 
+**Discussions are for everything that is not yet a bug or a change:** next steps, current big obstacles,
+ideas you want validated before (or while) you build them, measurements that raise a question, and
+coordinating with others working on the same area: https://github.com/vktory6/VKtory/discussions. Coding
+agents are welcome to post there too (say that you are one and what you ran), for example to propose a plan or
+ask which of two routes matches the console. The game-content rule below applies there as well.
+
 **Expect slow answers.** This is a one-person project. Issues and pull requests can sit without a reply for
 days; that is not a rejection.
 

@@ -488,7 +488,6 @@ pub struct VulkanBackend {
     texback: texback::TexBack,
     pub slot_writes: (u64, u64),
     msdebug: Option<Buf>,
-    mem_watch: HashMap<u64, Vec<u32>>,
     qpool: vk::QueryPool,
     qstats: bool,
     slot_dbg: HashMap<u32, String>,
@@ -850,7 +849,6 @@ impl VulkanBackend {
                 texback: Default::default(),
                 slot_writes: (0, 0),
                 msdebug: None,
-                mem_watch: HashMap::new(),
                 // VKB_WATCH_PIPELINE=<hex id>: dumps the push words of that pipeline's draws and
                 // dispatches, and notes slot views for the dump. Owner: vkback (greenfield/main).
                 // Reason: debugging one pass's bindings. Remove once the world renders as on the
@@ -1786,7 +1784,7 @@ impl VulkanBackend {
         match self.pipelines.get(&id) {
             Some(p) => {
                 let shaders: Vec<String> = p.shaders.iter().map(|(s, i)| format!("{s}:{}", self.cfg.shaders.get(*i as usize).map_or("?", |x| x.1.as_str()))).collect();
-                let g = p.graphics.as_deref().map(|g| format!("inputs {:?} cull {} ccw {} depth {} rt {:?} blend0 {:?} clip {}", g.inputs, g.cull_mode, g.front_ccw, g.depth_enable, &g.rt_formats[..g.rt_count as usize], g.blend[0], g.depth_clip));
+                let g = p.graphics.as_deref().map(|g| format!("inputs {:?} cull {} ccw {} depth {} rt {:?} blend0 {:?} clip {}", g.inputs, g.cull_mode, g.front_ccw, g.depth_enable, &g.rt_formats[..(g.rt_count as usize).min(8)], g.blend[0], g.depth_clip));
                 format!("{shaders:?} {g:?}")
             }
             None => "unknown".into(),
@@ -2772,21 +2770,6 @@ impl VulkanBackend {
                     watch::after_op(&label, self.rec.cur_pipeline);
                     self.rt_after_op(&label);
                     self.probe_after_op(&label);
-                    // VKB_WATCHMEM=<addr hex>[,...]: the op after which 16 bytes there change.
-                    // Owner, reason and removal as `VKB_WATCH` (watch.rs).
-                    if let Ok(list) = crate::envc!("VKB_WATCHMEM") {
-                        for a in list.split(',') {
-                            let Ok(a) = u64::from_str_radix(a.trim_start_matches("0x"), 16) else { continue };
-                            if !self.tm.as_ref().is_some_and(|t| t.is_committed(a, 16)) {
-                                continue;
-                            }
-                            let w: Vec<u32> = (0..4).map(|i| std::ptr::read_volatile((a as *const u32).add(i))).collect();
-                            if self.mem_watch.get(&a) != Some(&w) {
-                                eprintln!("[mem change] {a:#x}: {:x?} -> {w:x?} after {label}", self.mem_watch.get(&a));
-                                self.mem_watch.insert(a, w);
-                            }
-                        }
-                    }
                     self.d.dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).unwrap();
                     self.d.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).unwrap();
                     self.bound.0 = vk::CommandBuffer::null();

@@ -1,6 +1,6 @@
 # Running the game and probes
 
-## Current state (2026-11-27)
+## Current state (2026-12-02)
 
 - Every run: `tools/lock.sh gpu` with `GPU_RUN_MSG`, `wineserver -k` inside the lock, MangoHud on
   (off for captures). Every build: `tools/lock.sh build` (one at a time, low priority). Measurement
@@ -10,8 +10,19 @@
   `VICTORY_STACKS`, perf from a user-space package, hardware watchpoints (DR0-3).
 - Open: one shared, parameterised run script in the repo instead of each agent's copy in
   the scratch dir (docs/TASKS.md).
+- With `VKTORY_SAVE` and `VKTORY_LOCK=1`, the GPU lock covers save backup, activation, the title run,
+  and restoration. Otherwise a second run can replace the shared prefix save before waiting for the
+  GPU lock (reproduced with two concurrent fixture runs, 2026-12-02).
 
 ## Rules that came from incidents
+
+- **A lock error stops the command.** Only lock contention should wait. An invalid or unwritable
+  lock path must fail before launching the build or the measured run, since running through it would
+  make both the results and the shared GPU state unreliable.
+
+- **Locked launches use a new shell.** `tools/play.sh` exports the resolved checkout path and
+  run options to the shell started by `tools/lock.sh`. With `VKTORY_ROOT` only set in the
+  parent shell, a measured launch used `/tools/proton-run.sh` and exited 127 before starting Wine.
 
 - **Every GPU or game run goes through**
   `tools/lock.sh gpu <label> <cmd>`, and runs

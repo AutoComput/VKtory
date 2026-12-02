@@ -510,7 +510,11 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
         }));
         let dev = live.be.d.dev.clone();
         let timeline = live.be.timeline();
-        std::thread::Builder::new().name("vkback-fences".into()).spawn(move || watcher(dev, timeline)).ok();
+        if let Err(e) = std::thread::Builder::new().name("vkback-fences".into()).spawn(move || watcher(dev, timeline)) {
+            log_line(&format!("vkback live: renderer did not start: no timeline watcher: {e}"));
+            STOPPED.store(true, Relaxed);
+            return;
+        }
         log_line("vkback live: the title's fences are answered from the timeline");
     }
     log_line(&format!("vkback live: renderer up on {} (events from the title follow)", live.be.d.name));
@@ -531,7 +535,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
             Ok(d) => d,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| live.poll_held())).is_err() {
-                    log_line("vkback live: renderer panicked in its idle tick; it stops (the title goes on)");
+                    log_line("vkback live: renderer panicked in its idle tick");
                     STOPPED.store(true, Relaxed);
                     vkback::maporder::stop();
                     while let Ok(d) = drx.recv() {
@@ -555,7 +559,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
         HANDLED.fetch_add(1, Relaxed);
         let _ = btx.send(d);
         if r.is_err() {
-            log_line("vkback live: renderer panicked on a batch; it stops (the title goes on)");
+            log_line("vkback live: renderer panicked on a batch");
             STOPPED.store(true, Relaxed);
             vkback::maporder::stop();
             // Keep draining so the title never waits on us.
@@ -581,7 +585,7 @@ fn decoder(mut dec: vkback::live::Decoder, rx: std::sync::mpsc::Receiver<Vec<u8>
         let sent = match r {
             Ok(d) => tx.send(d).is_ok(),
             Err(_) => {
-                log_line("vkback live: the list stage panicked on a batch; the renderer stops (the title goes on)");
+                log_line("vkback live: the list stage panicked on a batch");
                 false
             }
         };
@@ -822,8 +826,15 @@ fn watcher(dev: ash::Device, timeline: vk::Semaphore) {
 }
 
 extern "C" fn live_done(args: *mut c_void) -> i32 {
+    // SAFETY: the PE dispatcher passes a live Call and supplies its output buffer (if any).
     let c = unsafe { &mut *(args as *mut Call) };
-    let (m, cv) = fence_state();
+    // SAFETY: the same Call keeps the PE side's output buffer valid until this entry returns.
+    unsafe { fill_done(c, fence_state(), &STOPPED) };
+    0
+}
+
+/// SAFETY: for nonzero `c.a[1]`, `c.a[0]` points to that many writable pairs of u64s.
+unsafe fn fill_done(c: &mut Call, (m, cv): &(Mutex<Fences>, std::sync::Condvar), stopped: &AtomicBool) {
     let out = c.a[0] as *mut u64;
     let cap = c.a[1] as usize;
     let wait = std::time::Duration::from_millis(c.a[2]);
@@ -836,21 +847,49 @@ extern "C" fn live_done(args: *mut c_void) -> i32 {
         c.o[3] = f.done;
         c.o[4] = f.signals.len() as u64;
         c.ret = 0;
-        return 0;
+        return;
     }
-    if f.ready.is_empty() {
-        f = cv.wait_timeout(f, wait).unwrap_or_else(|p| p.into_inner()).0;
+    if f.ready.is_empty() && !stopped.load(Relaxed) {
+        f = cv.wait_timeout_while(f, wait, |f| f.ready.is_empty() && !stopped.load(Relaxed))
+            .unwrap_or_else(|p| p.into_inner()).0;
+    }
+    if stopped.load(Relaxed) {
+        c.ret = DONE_RENDERER_STOPPED;
+        return;
     }
     let n = f.ready.len().min(cap);
     if n > 0 {
         vkback::lat::ev("handed", n as u64, f.ready[0].0);
     }
     for (i, (fence, value)) in f.ready.drain(..n).enumerate() {
+        // SAFETY: n is at most the capacity supplied by the caller.
         unsafe {
             *out.add(2 * i) = fence;
             *out.add(2 * i + 1) = value;
         }
     }
     c.ret = n as i64;
-    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stopped_renderer_reports_failure_even_with_ready_fences() {
+        let state = (Mutex::new(Fences { ready: vec![(3, 5)], ..Default::default() }), std::sync::Condvar::new());
+        let stopped = AtomicBool::new(true);
+        let mut out = [0u64; 2];
+        let mut call = Call { a: [out.as_mut_ptr() as u64, 1, 0, 0, 0, 0], ..Default::default() };
+        // SAFETY: out holds the one writable pair described by call.
+        unsafe { fill_done(&mut call, &state, &stopped) };
+        assert_eq!(call.ret, DONE_RENDERER_STOPPED);
+        assert_eq!(out, [0, 0]);
+
+        stopped.store(false, Relaxed);
+        // SAFETY: out still holds the same writable pair.
+        unsafe { fill_done(&mut call, &state, &stopped) };
+        assert_eq!(call.ret, 1);
+        assert_eq!(out, [3, 5]);
+    }
 }

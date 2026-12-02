@@ -392,12 +392,26 @@ a sample is suspect: repeat without `VICTORY_STACKS` before reading it as the ti
 
 ## Performance
 
+### Measure a scene
+
+- Run `tools/measure.sh <save> [bin dir] [world seconds]` to record one named save with both
+  locks held. The default report window is the first 140 seconds after the world marker.
+  `RUN_SECS` bounds the whole launch, including loading, and defaults to 360 seconds.
+- The run folder contains `lat.txt` and `report.txt`. A missing world marker or a trace
+  that ends before the requested window is an error. For an A/B comparison, use the same
+  save and window for all runs and check the report for any fresh shader translation.
+
 ### Save points
 - `tools/save.sh backup|restore|add|list`: named copies of the title's save folder in the prefix
   (`VKTORY_PREFIX`), kept under `VKTORY_DATA/saves-backup/`. `add <name> <zip-or-dir>` stores a save without
-  touching the current one. `play.sh` with `VKTORY_SAVE=<name>` restores that copy for one run and puts the
-  saves from before back when the run ends (a killed run leaves them as `before-run-<run>`), so a scene starts
+  touching the current one. A failed import keeps any previous copy with that name.
+  `play.sh` with `VKTORY_SAVE=<name>` restores that copy for one run and puts the
+  saves from before back when the run ends (a killed run leaves them as `before-run-<run>-<pid>`), so a scene starts
   from the same point every time.
+- With `VKTORY_LOCK=1`, the GPU lock covers the backup and both restores, so a second
+  run cannot replace the shared prefix's saves while the first run is using them.
+- Each launch creates its own timestamped run directory with a unique suffix, including when two
+  launches start in the same second. The directory name also identifies its pre-run save backup.
 
 ### Frame flight recorder: every frame of a run, the slow ones explained (frec + frames.py, boat30, boat30-2)
 - **Answers:** which frames of a run are over 33.3 ms (over ALL frames of the world window, not a steady state),

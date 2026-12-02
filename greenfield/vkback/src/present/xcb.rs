@@ -352,19 +352,17 @@ mod tests {
         index: c_int,
     }
 
-    /// Against the running X server (skipped without DISPLAY): a window made, watched, resized and
-    /// destroyed, its events and errors decoded from the server's own bytes. The window is never
-    /// mapped, so nothing shows.
+    /// Against a real X server: a window made, watched, resized and destroyed, its events and
+    /// errors decoded from the server's own bytes. CI supplies the server with xvfb-run.
     #[test]
+    #[ignore = "requires an X server; CI runs it under Xvfb"]
     fn real_events_decode() {
-        if std::env::var_os("DISPLAY").is_none() {
-            eprintln!("no DISPLAY: skipped");
-            return;
-        }
         let x = Xcb::load().unwrap();
+        // SAFETY: libxcb owns the connection and setup data until disconnect, and child windows
+        // are created and queried only after the connection check succeeds.
         unsafe {
             let c = (x.connect)(std::ptr::null(), std::ptr::null_mut());
-            assert_eq!((x.has_error)(c), 0);
+            assert_eq!((x.has_error)(c), 0, "could not connect to the test X server");
             let lib = libc::dlopen(c"libxcb.so.1".as_ptr(), libc::RTLD_NOW);
             let setup: unsafe extern "C" fn(*mut Conn) -> *const c_void = sym(lib, b"xcb_get_setup\0").unwrap();
             let roots: unsafe extern "C" fn(*const c_void) -> ScreenIter = sym(lib, b"xcb_setup_roots_iterator\0").unwrap();

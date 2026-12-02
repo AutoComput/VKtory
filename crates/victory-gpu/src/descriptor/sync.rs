@@ -60,7 +60,6 @@ pub(crate) fn sync_heaps() {
     let since = |at: std::time::Instant| at.elapsed().as_nanos() as u64;
     let mut job_ns = [0u64; 3];
     let mut short = 0u64;
-    let frame = crate::frame::current();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
@@ -73,43 +72,18 @@ pub(crate) fn sync_heaps() {
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(sink.count());
         let pages_a_job = sync_jobs();
-        // Ranges of the heap to look at, and whether a range is one the
-        // fallback of renderer port #2 looks at whole.
-        let mut parts: Vec<(usize, usize, bool)> = Vec::new();
-        let port = crate::port_descriptors::adopted(start);
-        if port {
-            // Renderer port #2: the slots the title's patched stores and our
-            // calls marked, in place of the changed pages; and a few of the
-            // pages the watch says were written, looked at whole.
-            let phase = crate::timeline::span("the heaps' records: the marks taken (renderer port 2)");
-            for (first, n) in crate::port_descriptors::take(start).unwrap_or_default() {
-                let from = start as usize + first as usize * step as usize;
-                parts.push((from, from + n as usize * step as usize, false));
-            }
-            phase.end();
-            if crate::port_descriptors::ask_due(frame) {
-                let began = std::time::Instant::now();
-                let phase = crate::timeline::span("the heaps' records: asking (renderer port 2's fallback)");
-                let taken = written.take(start as usize, end as usize);
-                phase.end();
-                spent[0] += since(began);
-                crate::port_descriptors::asked(&taken);
-            }
-            for page in crate::port_descriptors::to_check(frame) {
-                parts.push((page.max(start as usize), (page + crate::watch::PAGE).min(end as usize), true));
-            }
-        } else {
-            let began = std::time::Instant::now();
-            let phase = crate::timeline::span("the heaps' records: asking");
-            let taken = written.take(start as usize, end as usize);
-            phase.end();
-            spent[0] += since(began);
-            for (range_from, range_end) in taken {
-                let mut page = range_from & !(crate::watch::PAGE - 1);
-                while page < range_end {
-                    parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end), false));
-                    page += crate::watch::PAGE;
-                }
+        // Ranges of the heap to look at.
+        let mut parts: Vec<(usize, usize)> = Vec::new();
+        let began = std::time::Instant::now();
+        let phase = crate::timeline::span("the heaps' records: asking");
+        let taken = written.take(start as usize, end as usize);
+        phase.end();
+        spent[0] += since(began);
+        for (range_from, range_end) in taken {
+            let mut page = range_from & !(crate::watch::PAGE - 1);
+            while page < range_end {
+                parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
+                page += crate::watch::PAGE;
             }
         }
         // Standalone, a heap's first round: all of it (`SentSlots::first_look`), in place of what
@@ -119,18 +93,15 @@ pub(crate) fn sync_heaps() {
             let mut page = start as usize;
             while page < end as usize {
                 let next = (page & !(crate::watch::PAGE - 1)) + crate::watch::PAGE;
-                parts.push((page, next.min(end as usize), false));
+                parts.push((page, next.min(end as usize)));
                 page = next;
             }
         }
-        // The marks' runs are short: more of them a job.
-        let pages_a_job = if port { pages_a_job.max(parts.len() / 48) } else { pages_a_job };
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
         let began = std::time::Instant::now();
         let copied = sink.copied_begin(step as usize);
-        let samplers = heap.samplers();
         // A changed page's records are read where they are, each once, and compared
         // with the ones last seen as they are read, 32 bytes at a time (records of
         // another size, or without `safecopy`: into a copy of the page first, then
@@ -152,15 +123,14 @@ pub(crate) fn sync_heaps() {
             let mut page_bytes: Vec<u8> = Vec::new();
             let mut changed: Vec<u32> = Vec::new();
             let mut bits: Vec<u64> = Vec::new();
-            for &(from, to, check) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
-                let checking = check.then(std::time::Instant::now);
+            for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
                 crate::census::own(crate::census::HEAP_SYNC, from, to.saturating_sub(from));
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
                 // A record that straddles the range's ends is left
                 // to the range that holds its first byte.
                 let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
                 let lead = (start + first * step) as usize;
-                let records: &[u8] = if in_place {
+                if in_place {
                     // Read where they are, each record once, and compared
                     // as it is read (`host::Copied::changes_in_place`).
                     let at = std::time::Instant::now();
@@ -170,11 +140,8 @@ pub(crate) fn sync_heaps() {
                     // fails where a page is not there.
                     let whole = unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
                     out.ns[1] += since(at);
-                    // (A run of marked slots is no page; nor does it ask the guards.)
-                    if !port || check {
-                        out.pages += 1;
-                        out.views += u64::from(crate::watch::guarded(from, to));
-                    }
+                    out.pages += 1;
+                    out.views += u64::from(crate::watch::guarded(from, to));
                     out.bytes += (to - from) as u64;
                     out.looked += count;
                     out.short += u64::from(!whole);
@@ -182,7 +149,7 @@ pub(crate) fn sync_heaps() {
                     // last seen now.
                     // SAFETY: this part's records alone, which nothing else
                     // writes meanwhile.
-                    unsafe { copied.seen(first as u32, count as usize) }
+                    unsafe { copied.seen(first as u32, count as usize) };
                 } else {
                     // The page's records are read through the kernel, into a
                     // copy: a page the title unmaps meanwhile fails the read
@@ -209,28 +176,13 @@ pub(crate) fn sync_heaps() {
                     // another, and only records that lie whole in one are its.
                     unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
                     out.ns[1] += since(at);
-                    records
-                };
-                let at = std::time::Instant::now();
-                if check {
-                    for &index in &changed {
-                        let off = (u64::from(index) - first) as usize * step as usize;
-                        let word = records
-                            .get(off..off + 4)
-                            .and_then(|b| b.try_into().ok())
-                            .map_or(0, u32::from_le_bytes);
-                        // Renderer port #2's fallback: what no mark told of.
-                        crate::port_descriptors::missed(index, start + u64::from(index) * step, !samplers && word == VIEW_TAG, false);
-                    }
                 }
+                let at = std::time::Instant::now();
                 if !changed.is_empty() {
                     out.mirrored += changed.len() as u64;
                     sink.send_batch(&changed, start, step, &mut out.loose);
                 }
                 out.ns[2] += since(at);
-                if let Some(began) = checking {
-                    crate::port_descriptors::CHECKED[4].fetch_add(since(began), Relaxed);
-                }
             }
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
@@ -332,7 +284,6 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 pub(crate) fn sync_line(frames: f64) {
     #[cfg(windows)]
     sent::line(frames);
-    crate::port_descriptors::line(frames);
     let [pages, looked, mirrored, micros] = [0, 1, 2, 3].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     let jobs = [0, 1, 2].map(|i| SYNC_JOBS_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6 / frames);

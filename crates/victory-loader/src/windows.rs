@@ -91,12 +91,6 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         let applied = unsafe { crate::hooks::disarm_watchdog(loaded.base(), &prepared.original_hash) };
         tracing::info!(applied, "title watchdog hooks");
     }
-    if std::env::var_os(crate::hooks::POOL_NO_ASSERT_ENV).is_some() {
-        // SAFETY: just mapped, and no title code has run.
-        let applied =
-            unsafe { crate::hooks::disarm_pool_asserts(loaded.base(), &prepared.original_hash) };
-        tracing::info!(applied, "title pool-assert hooks ({})", crate::hooks::POOL_NO_ASSERT_ENV);
-    }
     // SAFETY: just mapped, and no title code has run.
     unsafe { crate::rt_budget::start(loaded.base(), &prepared.original_hash) };
     tracing::info!(

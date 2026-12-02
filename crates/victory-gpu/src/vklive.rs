@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 pub(crate) mod codes {
     include!("../../../greenfield/wine/codes.rs");
 }
-use codes::{Call, DONE_STAMP_GPU, DONE_STAMP_SYSTEM, OP_LIVE_DONE, OP_LIVE_EVENTS, OP_LIVE_GUARDS, OP_LIVE_STATS, OP_LIVE_WINDOW};
+use codes::{Call, DONE_RENDERER_STOPPED, DONE_STAMP_GPU, DONE_STAMP_SYSTEM, OP_LIVE_DONE, OP_LIVE_EVENTS, OP_LIVE_GUARDS, OP_LIVE_STATS, OP_LIVE_WINDOW};
 /// Event kind (`vicrec::event::WRITTEN`): title memory written, (address, length) u64 pairs.
 const WRITTEN: u8 = 9;
 /// Buffered events go to the unix side at each queue call and whenever this much has gathered.
@@ -72,6 +72,13 @@ fn start_watcher() {
                 let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_DONE, (&raw mut call).cast()) };
                 if st == crate::unixgate::ENDING {
                     return;
+                }
+                if st == 0 && call.ret == DONE_RENDERER_STOPPED {
+                    // This thread has returned from dispatch. Close the gate and let any
+                    // other unix calls return before Wine ends their PE threads.
+                    tracing::error!("vkback live: renderer stopped; ending the title (see vk.log for the renderer error)");
+                    crate::unixgate::close();
+                    std::process::exit(6);
                 }
                 if st != 0 || call.ret < 0 {
                     tracing::warn!(status = st, ret = call.ret, "vkback live: no fences from the unix side; the watcher stops");

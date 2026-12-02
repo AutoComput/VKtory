@@ -16,6 +16,15 @@
 - Every save call now logs one line (`save call api=... hr=... ms=...`) in log.txt. A save that is asked for and
   fails shows its HRESULT. A submit whose completion never reaches the title shows a `SubmitUpdateAsync` line
   without a following `SubmitUpdateResult`.
+- **The save log reads the block before completing it (2026-12-01).** `quota_async` logged `queue_of(block)`
+  after `finished_with`, and that crashed a house-save run ~60 world s in: the title took the
+  `GetRemainingQuotaResult` on another thread, reused the block, and `queue_of` took a reference on the stale queue
+  handle it found there (`0x1400`; `Arc::increment_strong_count` wrote `0x13f0`, access violation in
+  `xgamesave::quota_async`, exit 5). The same holds after `finished` and `pending_with`, so all six save calls now
+  read the queue first. A completed block is the title's again, as xasync's own providers already assume ("Copied
+  out: completing may clean up"). The forks (VIctory-xmem, SlaktarnVI) never had it: they complete
+  last and have no save log. Test: `the_save_log_reads_the_queue_before_completing` (an immediate completion port
+  whose routine overwrites the block's queue inside the call).
 
 ## What the title does (g-prison, 2026-11-29)
 - At start: InitializeProviderAsync (config `<title id>`) on a queue of its own, a

@@ -2,6 +2,11 @@
 
 ## Current state (2026-11-27)
 
+- **Renderer failure:** the PE fence watcher receives a stopped-renderer result from
+  `OP_LIVE_DONE`. It closes the Unix call gate before ending the process with status 6.
+  The renderer writes the reason to the run log. Tested under Proton with an unusable shader
+  translator, which previously left the title waiting for fences (issue #213).
+
 - This file is the dated log of bringing the live bridge up (2026-11-26 to the morning of
   2026-11-27): recorder hooks, the umem page pool, standalone mode (`VICTORY_VKBACK=2`), the
   first picture, and the black world. The black world's cause was vkback reading every SRV
