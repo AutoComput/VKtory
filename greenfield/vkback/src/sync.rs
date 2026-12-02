@@ -53,6 +53,8 @@ impl VulkanBackend {
     /// required for UAV and state hazards), around copies, after internal writes, and between two
     /// draws/clears on the same image (which D3D12 orders by itself).
     pub(crate) fn pre_op_precise(&mut self, cb: vk::CommandBuffer, class: &'static str) -> vk::CommandBuffer {
+        // VKB_TLCAP (tlcap.rs): the op's slot reads and target-less draws, while a mark records.
+        self.tlcap_op(cb, class);
         self.sync_stats.ops += 1;
         let mut cb = cb;
         let is_copy = class == "op: copy";

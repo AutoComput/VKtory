@@ -1111,7 +1111,7 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
   is shown in the pass itself, and the 640x360 pass's image is not identified yet.
 - **The symptom's shape (maintainer, 2026-12-01):** not a per-frame alternation: about one frame in 30 shows the face
   without its shadows, the frames around it are right (issue #135: 5-7 of 40 frames, same shape).
-- **Caught (look-back capture, branch greenfield/flickercap 7048e104c, maintainer F9 run 2026-12-01, boat cutscene, mark 2):**
+- **Caught (look-back capture, `VKB_TLCAP` F9 ring, on main since 2026-12-01, maintainer F9 run 2026-12-01, boat cutscene, mark 2):**
   in the last frames before the press (title presents 1658-1661) whole regions of the scene change brightness for
   one frame at a time (25, 17, 26 of 480 screen blocks, by about 11-12 levels), the lit frames looking like the scene
   without its shadows. The target-less passes' images barely change at those presents (2-10 texels of the 80x45 tile

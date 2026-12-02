@@ -315,6 +315,7 @@ impl Live {
         let rdc = rdc_api().is_some() && !self.rdc_on && crate::envc!("VKB_LIVE_SHOT").is_ok();
         let (n, line) = crate::hotkey::mark_line(self.stats.presents, self.frame_started, rdc)?;
         (self.log)(&line);
+        self.be.tlcap_arm(n, self.stats.presents);
         self.be.hold.window.mark_next(n, self.stats.presents);
         rdc.then_some(n)
     }

@@ -88,6 +88,7 @@ impl Live {
                 // processed (as with the dedupe on), only checked: it must neither change the slot
                 // nor touch a depth twin.
                 let a = r.addr & !DEDUPED;
+                crate::tlcap::slot_read(a);
                 self.dedupe_check[0] += 1;
                 if !self.slot_cache.holds(a, r.words) {
                     self.dedupe_check[1] += 1;

@@ -88,6 +88,40 @@ maintainer from reports; the owning or next agent fills in the exact commands.
   frame capture without the RenderDoc layer (a RenderDoc capture freezes the game ~5 min and writes ~9 GB, so it is
   not on by default); keys reach the game only with focus.
 
+### Target-less draws over 3 frames (VKB_TLCAP, tlcap.rs, flickercap)
+- **Answers:** what draws with no colour or depth target do over consecutive frames, which RenderDoc cannot capture
+  here: per draw its list, pipeline, rasterizer state, viewport/scissor/area and the UAV/SRV images and UAV buffers its
+  slots show; the first later read of each written image with the title barriers and list starts in between; slots read
+  while null for a cause that passes (show_new_later, slot retries with their cause, refused_slots; for every op, so
+  also "newly made images show empty"); copies of the written images before and after each run of such draws.
+- **Run:** `VKB_TLCAP=1` (`log` = no copies; the copies add a barrier and end the render pass, which could hide a race)
+  plus `VKB_LIVE_SHOT`, then F9 marks (each records the next 3 frames; a mark while one records is refused).
+  User: `env PLAY_BUILD=<bin> VKB_TLCAP=1 <scratch>/play/play.sh boat`. Scripted: `<scratch>/flickercap/smoke.sh <name>`
+  (boat start without skip, `MARKS="10 12 14 16"` world seconds, `EXTRA="VICTORY_VKBACK_DEDUPE=check"` for complete
+  per-op slot sets, `TL=log`). Output `<run>/tlcap-markN.txt` + `tlcap-markN-f<F>-<seq>-<before|after>-<id>.bin`.
+- **Read:** `python3 greenfield/tools/tlcap.py <run> [--mark N] [--spirv]`: texels each run changed, texels differing
+  between frames with a coarse grid; `--spirv` = image writes / image atomics / atomics by kind / interlock / kills per
+  shader from the shader store; A-B-A texels (f0 == f2 != f1, flicker rather than motion) with their places.
+- **Where:** vkback `tlcap.rs`; hooks in sync.rs `pre_op_precise`, lib.rs `barrier`/`barrier_groups`/`sync`/`end_list`,
+  slotwrite.rs, arena.rs `hold_new`, notes.rs `note`, live.rs `mark`, live/present.rs.
+- **Cost:** off: one env check per hook. On: one 384 MiB host-cached buffer at the first mark (18-102 ms there), the copies
+  ride in the lists' command buffers; files on the `vkback-tlcap` thread (bounded queue, drop + count). A boat mark
+  ~10 MB of copies.
+- **Look-back (for a glitch F9 can only follow):** any `VKB_TLCAP` value keeps the last 60 shown frames at 960x540
+  (present/lookback.rs, 118 MiB host-cached, blit + copy in each present's own submission); `VKB_TLCAP=1` also the last
+  60 presents' target-less images (tlcap.rs stage ring, 11 MiB, images over 192 KiB a frame left out and counted).
+  F9 dumps both, the frames BEFORE the press: `<run>/tlring-markN.{bin,txt}`, `tlstage-markN.{bin,txt}` (dump threads,
+  300 ms after the press). Read: `tlcap.py <run> --ring [--png] [--thr 6]`: frames whose 32x32 screen blocks differ
+  from both neighbours while those agree, with the stage images' one-frame texels per present; `--png` writes
+  prev/cur/next strips. In camera motion it also flags cuts and pans, so look at the strips. The stage copies add a
+  barrier at each target-less run's end every frame; `VKB_TLCAP=log` gives the frame ring with no change to rendering.
+- **Also:** each draw line names its arguments (direct counts or the indirect buffer). Every op that reads a
+  target-less draw's image gets its UAV images copied after it (`consumer` copies, once per frame and image), and
+  tlcap.py compares them frame to frame.
+- **Limits:** slot reads of an Execute's index slots or an earlier call do not count for the op. A draw with no UAV
+  image among its slots then gets the UAV images of the first 16 slots of each descriptor table its programs read
+  (from what each slot was last written with). Indirect draw counts are not read back. Copies are mip 0 only. Readers through copy/resolve sources are not tracked. One mark at a time.
+
 ### Screenshots: `<VKB_LIVE_SHOT>.req` / `.src` (present/shot.rs, fastshot 2026-11-29)
 - **Answers:** what the window showed on N consecutive frames (picture gate bursts, run2.sh SHOTS/LOAD_SHOT/
   MANUAL_SHOTS), and on request the title's raw present source before the window scale.

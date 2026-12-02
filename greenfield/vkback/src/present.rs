@@ -19,6 +19,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 mod blend;
 mod line;
+mod lookback;
 mod overlay;
 mod scale;
 mod shot;
@@ -100,6 +101,9 @@ impl Window {
         let p = self.presenter.as_mut().unwrap();
         if let Some(m) = self.mark.take() {
             p.mark_req = Some(m);
+            if let Some(l) = p.lookback.as_mut() {
+                l.dump(m.0, log);
+            }
         }
         let skipped = p.skipped;
         match p.show(d, run, what, log) {
@@ -208,6 +212,8 @@ struct Presenter {
     mark_req: Option<(u32, u64)>,
     ring: Vec<Arc<shot::ReadBuf>>,
     pending: Option<shot::Taken>,
+    /// `VKB_TLCAP`: the last shown frames, dumped by a mark (lookback.rs).
+    lookback: Option<lookback::Lookback>,
 }
 
 /// A request file (`<shot>.rdc`) asks for N frames in a row when it holds the number
@@ -262,6 +268,7 @@ impl Presenter {
                 mark_req: None,
                 ring: vec![],
                 pending: None,
+                lookback: lookback::Lookback::new(d, log),
             };
             // From here on Drop frees what was made.
             p.surface = p.win.surface(d)?;
@@ -752,6 +759,9 @@ impl Presenter {
             d.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
             let range = color_range();
             self.compose(d, cb, idx as usize, dst, &what)?;
+            if let Some(l) = self.lookback.as_mut() {
+                l.record(d, cb, src, w, h, fmt);
+            }
             // Screenshots (shot.rs): this frame's copies ride in its own submission; timed for the shot's line.
             let t_shot = std::time::Instant::now();
             let mut taken = self.take_shot(d, (src, w, h, fmt), log);

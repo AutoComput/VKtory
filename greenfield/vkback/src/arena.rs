@@ -464,6 +464,9 @@ impl crate::VulkanBackend {
             return false;
         }
         self.note("slot of an image made while batches sent before it ran: null until they ran (victory-gpu show_new_later)", || format!("{addr:#x}"));
+        if crate::tlcap::on() {
+            crate::tlcap::nulled(addr, Some("show_new_later (image made while batches sent before it ran)"), self.frame_no);
+        }
         self.write_null_slot(index);
         self.uncache.push(addr);
         self.arena.later.push((addr, made));

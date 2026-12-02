@@ -166,6 +166,10 @@ impl crate::VulkanBackend {
     /// One hit of kind `cat`, with its example (`Issue::hit`).
     #[inline]
     pub(crate) fn note(&mut self, cat: &str, ex: impl FnOnce() -> String) {
+        // VKB_TLCAP (tlcap.rs): the cause a following slot retry is logged with.
+        if crate::tlcap::on() {
+            crate::tlcap::last_kind(cat);
+        }
         self.issues.hit(cat, ex);
     }
 }

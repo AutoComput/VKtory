@@ -29,6 +29,7 @@ VKB_BARRIER_DST        ab     stages = sync barriers name graphics, compute and 
 VKB_CBV_SSBO           option 1 = the heap's constant views are storage buffers (shaders and layout; dxil-probe reads it too): for devices whose uniform buffers need coarser offsets than storage buffers (NVIDIA 64 against 16 bytes), where the title's constant views would nearly all need copies (layout.rs)
 VKB_COVER              debug  coverage dump of one pipeline
 VKB_CLAMP_VERIFY       debug  1 = check indirect dispatches at risk of args read early by the epoch prologue clamp (sync.rs verify_clamp, gpu-hints #5)
+VKB_TLCAP              debug  any value: look-back ring of the last 60 shown frames, dumped by F9 (present/lookback.rs); 1 = also the last 60 presents' target-less images, and an F9 mark records the next 3 frames' target-less draws, the reads of their UAV images, null slots, and copies of those images (log = no copies; tlcap.rs, flickercap)
 VKB_DIFFBUF            debug  buffer diff
 VKB_VALDUMP            debug  <pixel hash prefix>[:<w>x<h>]: every 32-bit value of that pixel shader at the probe point's 32x32 texels -> <shot>.valdump.bin (valdump.rs, jar)
 VKB_DXIL_PROBE         path   dxil-probe tool

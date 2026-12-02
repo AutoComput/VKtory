@@ -93,6 +93,7 @@ running-the-game.md (how to run), then your topic.
 | [upstream-review-1129.md](upstream-review-1129.md) | Every fork commit since ffe310eb2 reviewed (triage 2): what was ported, what is contested (BCPack), what is a symptom-hider; whole-store DXIL diff method |
 | [fork-compare.md](fork-compare.md) | What the community forks have that greenfield lacks (shared crates only; no fork has a Vulkan path): BC7/BCPack and partial-mip detile candidates |
 | [distshadow.md](distshadow.md) | The distant-shadow walkers' wild pointers were lane writes lost in per-lane branches: writelane/readlane regions wave-wide, scalar_splits speed, residue counted at run time |
+| [flickercap.md](flickercap.md) | The boat cutscene's target-less draws (80x45 tile binning, a 640x360 atomic pass): barriers, order-independent writes, state and area checked by F9 marks (VKB_TLCAP); float-typed stores into UINT views |
 
 ## What belongs here
 

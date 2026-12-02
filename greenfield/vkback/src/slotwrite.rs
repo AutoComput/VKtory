@@ -106,6 +106,7 @@ impl VulkanBackend {
     /// A slot read whose words are unchanged (live's cache hit): only precise sync's read set.
     #[inline]
     pub fn slot_read_at(&mut self, addr: u64) {
+        crate::tlcap::slot_read(addr);
         if self.precise && !self.direct {
             self.cur_reads.insert(addr);
         }
@@ -159,6 +160,9 @@ impl VulkanBackend {
     }
 
     pub(crate) fn write_slot_uncounted_at(&mut self, addr: u64, known_index: Option<u32>, words: [u32; 3], resolved: ResolvedRef<'_>) {
+        if crate::tlcap::on() {
+            crate::tlcap::write_start(addr, &resolved);
+        }
         if self.precise && !self.direct && self.epoch_reads.contains(&addr) {
             self.conflict = true;
         }
@@ -585,12 +589,23 @@ impl VulkanBackend {
     fn slot_exit(&mut self, addr: u64, known_index: Option<u32>, exit: Exit) {
         match exit.after() {
             After::Retry => {
+                if crate::tlcap::on() {
+                    crate::tlcap::nulled(addr, None, self.frame_no);
+                }
                 let tries = self.slot_retry_fail_at(addr, known_index);
                 self.note("slot left null for a cause that can pass (written again later)", || format!("{addr:#x} (try {tries})"));
                 return;
             }
             After::Uncache => self.uncache.push(addr),
             After::Keep | After::Other => {}
+        }
+        // VKB_TLCAP: `hold_new` (nulled there) and `refused_slots` leave the slot null until a later write; the rest show their words.
+        if crate::tlcap::on() {
+            match exit {
+                Exit::Own(w) if w.starts_with("hold_new") => {}
+                Exit::Own(w) if w.starts_with("refused_slots") => crate::tlcap::nulled(addr, Some(w), self.frame_no),
+                _ => crate::tlcap::cleared(addr),
+            }
         }
         // Whatever retry the slot owed is over: it is written, or its words changed.
         if let Some(tries) = self.slot_retry_done_at(addr, known_index)

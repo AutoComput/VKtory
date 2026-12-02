@@ -9,6 +9,7 @@ impl Live {
         let tr = self.triggers.take();
         let arm = self.frec.at_present(self.stats.presents, self.busy_us, self.be.prof_snap());
         self.store_poll();
+        self.be.tlcap_present(self.stats.presents);
         let mark_rdc = self.mark();
         let now = std::time::Instant::now();
         if matches!(self.stats.presents, 1..=3) {
