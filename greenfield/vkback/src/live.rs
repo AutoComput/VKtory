@@ -30,6 +30,7 @@ use vicrec::event::{Entry, Event, Parsed};
 mod liststage;
 mod slots;
 mod storestart;
+mod planes;
 mod present;
 mod uavclear;
 pub use liststage::{Decoded, Decoder};
@@ -773,7 +774,7 @@ impl Live {
                 *v = (*v).max(*value);
                 self.release(false);
             }
-            Call::Present { planes, resources, .. } => {
+            Call::Present { planes, resources, each, .. } => {
                 // victory-gpu: what a queue still holds at a present runs now, whatever it waits
                 // for (a wait is not kept across frames).
                 let t0 = crate::tick::Tick::now();
@@ -784,11 +785,11 @@ impl Live {
                 // thread (`queue_call`); the renderer does not wait for it.
                 self.be.flush_held();
                 self.stats.presents += 1;
-                for &r in resources {
+                for &r in resources.iter().chain(each.iter().flat_map(|p| &p.resources)) {
                     self.obj(r, seq);
                 }
                 let t0 = crate::tick::Tick::now();
-                self.present(*planes, resources);
+                self.present(*planes, resources, each);
                 self.be.pf("present: total of present()", t0);
                 crate::lat::ev("shown", self.stats.presents, 0);
                 let t0 = crate::tick::Tick::now();

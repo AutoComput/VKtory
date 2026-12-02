@@ -21,6 +21,7 @@ mod blend;
 mod line;
 mod lookback;
 mod overlay;
+pub mod planes;
 mod scale;
 mod shot;
 #[cfg(windows)]
@@ -32,10 +33,11 @@ use win32::Native;
 #[cfg(unix)]
 use xcb::Native;
 
-/// What a present shows: the title's frame (with the compile line over it for a moment after a
-/// wait, `line`), or the last one shown with the compile line over it (`pipewait`).
+/// What a present shows: the title's frame (plane 0 `src` at `place`, the further planes `over` over
+/// it: planes.rs; with the compile line over it for a moment after a wait, `line`), or the last one
+/// shown with the compile line over it (`pipewait`).
 pub enum Source<'a> {
-    Title { src: vk::Image, w: u32, h: u32, fmt: vk::Format, line: Option<(&'a str, usize, usize)> },
+    Title { src: vk::Image, w: u32, h: u32, fmt: vk::Format, line: Option<(&'a str, usize, usize)>, place: planes::Place, over: &'a [planes::Layer] },
     Overlay { text: &'a str, done: usize, total: usize },
 }
 
@@ -200,6 +202,9 @@ struct Presenter {
     /// The overlay's blend draw for the swapchain of the moment (none: it could not be made; the
     /// held frame is shown without the line, said once on stderr).
     blend: Option<blend::Blend>,
+    /// The draw of the planes after plane 0 for the swapchain of the moment (none: it could not be
+    /// made; plane 0 is shown alone, said on stderr).
+    over: Option<planes::Over>,
     /// The area-filter downscale (scale.rs); none: not made, the bilinear blit is used.
     scale: Option<scale::Scale>,
     /// The swapchain's colour space (logged with the title frame's format).
@@ -256,6 +261,7 @@ impl Presenter {
                 held_full: false,
                 panel: None,
                 blend: None,
+                over: None,
                 scale: match scale::Scale::new(d) {
                     Ok(s) => Some(s),
                     Err(e) => {
@@ -353,14 +359,16 @@ impl Presenter {
             self.format = f.format;
             self.color_space = f.color_space;
             self.size_ring(d);
-            // The device is idle (above): no present uses the old draw's views.
+            // The device is idle (above): no present uses the old draws' views.
             self.blend = None;
+            self.over = None;
             if self.keep {
                 match blend::Blend::new(&d.dev, &self.images, f.format) {
                     Ok(b) => self.blend = Some(b),
                     Err(e) => eprintln!("vkback live: overlay blend draw not made ({e}); the held frame is shown without the line"),
                 }
             }
+            self.over = planes::Over::new(d, &self.images, f.format).map_err(|e| eprintln!("vkback live: ERROR planes draw not made ({e}); a present of more than one plane shows plane 0 alone")).ok();
         }
         Ok(())
     }
@@ -457,17 +465,18 @@ impl Presenter {
         let (ew, eh) = (self.extent.width, self.extent.height);
         unsafe {
             match *what {
-                Source::Title { src, w, h, fmt, line } => {
-                    // Keep the aspect ratio: letterbox into the window.
-                    let (ww, wh) = (ew as f32, eh as f32);
-                    let s = (ww / w as f32).min(wh / h as f32);
-                    let (bw, bh) = (((w as f32 * s) as i32).max(1), ((h as f32 * s) as i32).max(1));
-                    let (ox, oy) = ((ww as i32 - bw) / 2, (wh as i32 - bh) / 2);
-                    // A shrink goes through the area filter (scale.rs); the same size (nothing to
-                    // filter: a plain copy), an enlargement (bilinear is right for that), a source
-                    // the filter cannot read go through the blit.
-                    let shrink = (bw as u32) < w || (bh as u32) < h;
-                    let flags = if shrink { scale::flags_for(d, fmt) } else { None };
+                Source::Title { src, w, h, fmt, line, place, over } => {
+                    // Keep the aspect ratio: letterbox the screen into the window; plane 0's source
+                    // rectangle goes to its place on it (planes.rs; a whole plane 0 fills it).
+                    let screen = planes::screen((ew, eh), (w, h), &place);
+                    let [ox, oy, bw, bh] = planes::placed(screen, place.dst());
+                    let [sx0, sy0, sx1, sy1] = place.src(w, h);
+                    let (sw, sh) = ((sx1 - sx0) as u32, (sy1 - sy0) as u32);
+                    // A shrink of the whole texture goes through the area filter (scale.rs); the same
+                    // size (nothing to filter: a plain copy), an enlargement (bilinear is right for
+                    // that), a source the filter cannot read, a part of the texture go through the blit.
+                    let shrink = (bw as u32) < sw || (bh as u32) < sh;
+                    let flags = if shrink && (sw, sh) == (w, h) { scale::flags_for(d, fmt) } else { None };
                     let filter = match (self.scale.as_mut(), flags) {
                         (Some(sc), Some(_)) => match sc.prepare(d, cb, src, fmt, bw as u32, bh as u32) {
                             Ok(()) => true,
@@ -494,14 +503,14 @@ impl Presenter {
                         sc.stamp_begin(cb);
                     }
                     let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
-                    let (from, from_layout, from_size, filter_kind) = if filter {
-                        (self.scale.as_ref().unwrap().image(), vk::ImageLayout::GENERAL, (bw, bh), vk::Filter::NEAREST)
+                    let (from, from_layout, from_rect, filter_kind) = if filter {
+                        (self.scale.as_ref().unwrap().image(), vk::ImageLayout::GENERAL, [0, 0, bw, bh], vk::Filter::NEAREST)
                     } else {
-                        (src, vk::ImageLayout::GENERAL, (w as i32, h as i32), if shrink || (bw as u32, bh as u32) != (w, h) { vk::Filter::LINEAR } else { vk::Filter::NEAREST })
+                        (src, vk::ImageLayout::GENERAL, [sx0, sy0, sx1, sy1], if shrink || (bw as u32, bh as u32) != (sw, sh) { vk::Filter::LINEAR } else { vk::Filter::NEAREST })
                     };
                     let blit = vk::ImageBlit::default()
                         .src_subresource(layers)
-                        .src_offsets([vk::Offset3D::default(), vk::Offset3D { x: from_size.0, y: from_size.1, z: 1 }])
+                        .src_offsets([vk::Offset3D { x: from_rect[0], y: from_rect[1], z: 0 }, vk::Offset3D { x: from_rect[2], y: from_rect[3], z: 1 }])
                         .dst_subresource(layers)
                         .dst_offsets([vk::Offset3D { x: ox, y: oy, z: 0 }, vk::Offset3D { x: ox + bw, y: oy + bh, z: 1 }]);
                     d.dev.cmd_clear_color_image(cb, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &black, &[range]);
@@ -535,6 +544,9 @@ impl Presenter {
                     if let Some(h) = held {
                         d.dev.cmd_blit_image(cb, from, from_layout, h, vk::ImageLayout::GENERAL, &[blit], filter_kind);
                         self.held_full = true;
+                    }
+                    if !over.is_empty() {
+                        self.over_planes(d, cb, idx, dst, screen, over, held)?;
                     }
                     if let Some(sc) = self.scale.as_mut() {
                         sc.stamp_end(cb);
@@ -850,6 +862,7 @@ impl Drop for Presenter {
             }
             self.ring.clear();
             self.blend = None;
+            self.over = None;
             self.scale = None;
             if self.swapchain != vk::SwapchainKHR::null() {
                 self.swap_fn.destroy_swapchain(self.swapchain, None);

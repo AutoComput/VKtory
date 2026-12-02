@@ -29,14 +29,21 @@ fn main() {
             .unwrap_or_else(|e| panic!("{glslc} (shaderc) is needed to build vkback's shaders: {e}"));
         assert!(o.status.success(), "{glslc} {}: {}", p.display(), String::from_utf8_lossy(&o.stderr));
     }
-    // The overlay's blend draw (src/present/blend.vert, blend.frag): SPIR-V words in a generated
-    // Rust file, `include!`d by present/blend.rs.
+    // The presenter's draws (src/present/<draw>.vert, <draw>.frag): the overlay's blend draw and the
+    // planes' composition, SPIR-V words in a generated Rust file per draw, `include!`d by
+    // present/<draw>.rs.
+    for draw in ["blend", "planes"] {
+        graphics(&glslc, &out, draw);
+    }
+}
+
+fn graphics(glslc: &str, out: &str, draw: &str) {
     let mut rs = String::new();
-    for (src, name) in [("blend.vert", "VERT"), ("blend.frag", "FRAG")] {
-        let p = Path::new("src/present").join(src);
+    for (src, name) in [(format!("{draw}.vert"), "VERT"), (format!("{draw}.frag"), "FRAG")] {
+        let p = Path::new("src/present").join(&src);
         println!("cargo:rerun-if-changed={}", p.display());
-        let spv = Path::new(&out).join(format!("{src}.spv"));
-        let o = Command::new(&glslc)
+        let spv = Path::new(out).join(format!("{src}.spv"));
+        let o = Command::new(glslc)
             .args(["-O", "--target-env=vulkan1.3"])
             .arg(&p)
             .arg("-o")
@@ -52,5 +59,5 @@ fn main() {
         rs += &format!("pub const {name}: &[u32] = &[{}];
 ", words.join(", "));
     }
-    std::fs::write(Path::new(&out).join("blend_spv.rs"), rs).unwrap();
+    std::fs::write(Path::new(out).join(format!("{draw}_spv.rs")), rs).unwrap();
 }

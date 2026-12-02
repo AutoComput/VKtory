@@ -64,6 +64,8 @@ entries! {
     DispatchX = 43, DispatchMeshX = 44, Sync = 45, ListResetX = 46,
     BarrierGroups = 47, AllocateUpload = 48, BarrierGroupsFull = 49,
     ClearUavUint = 50, ClearUavFloat = 51,
+    // Present: planes, the plane descriptions, plane 0's resources, then the description stride
+    // and each plane's resources, source rectangle and placement (frame planes.rs).
     Execute = 100, Signal = 101, Wait = 102, Present = 103, CopyPageMappings = 104,
     CopyPageMappingsRanges = 105,
     CreateQueue = 200, CreateQueueX = 201, CreateAllocator = 202, CreateList = 203,

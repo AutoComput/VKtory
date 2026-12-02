@@ -139,7 +139,11 @@ pub(crate) extern "system" fn execute(this: This, count: u32, lists: *const This
     let _ = this;
 }
 
-/// The start of a present plane: frame token, then the plane's resources.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod planes;
+
+/// The start of a present plane: frame token, then the plane's resources (the whole description:
+/// [`planes::PlaneRecord`]).
 #[repr(C)]
 pub(crate) struct Plane {
     token: u64,
@@ -284,7 +288,7 @@ pub(crate) fn frames_presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// A present: recorded; vkback shows the first plane's first resource in the title's window.
+/// A present: recorded with every plane (`planes`); vkback composes the planes in the title's window.
 extern "system" fn present(
     this: This,
     planes: u32,
@@ -292,7 +296,11 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     #[cfg(windows)]
-    crate::record::call!(crate::record::Entry::Present, this, planes, crate::record::Bytes::of(plane_parameters, planes as usize), crate::record::Bytes::of(if planes > 0 && !plane_parameters.is_null() { unsafe { (*plane_parameters).resources } } else { std::ptr::null() }, if planes > 0 && !plane_parameters.is_null() { unsafe { (*plane_parameters).count as usize } } else { 0 }));
+    if let Some(rest) = planes::encode(planes, plane_parameters.cast(), &crate::safecopy::read_into) {
+        crate::record::call!(crate::record::Entry::Present, this, planes, rest);
+    } else {
+        crate::record::call!(crate::record::Entry::Present, this, planes, crate::record::Bytes::of(plane_parameters, planes as usize), crate::record::Bytes::of(if planes > 0 && !plane_parameters.is_null() { unsafe { (*plane_parameters).resources } } else { std::ptr::null() }, if planes > 0 && !plane_parameters.is_null() { unsafe { (*plane_parameters).count as usize } } else { 0 }));
+    }
     let called = crate::timeline::span("the title's Present");
     #[cfg(windows)]
     crate::timeline::title_thread();

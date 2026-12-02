@@ -268,12 +268,14 @@ impl VulkanBackend {
         self.hold.window = win;
     }
 
-    /// Shows the title's frame `src` in the game window: whether it was shown.
-    pub fn show_title(&mut self, src: ash::vk::Image, w: u32, h: u32, fmt: ash::vk::Format, log: &mut dyn FnMut(&str)) -> bool {
+    /// Shows the title's frame in the game window (plane 0 `src` at `place`, the planes `over` over
+    /// it: present/planes.rs): whether it was shown.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_title(&mut self, src: ash::vk::Image, w: u32, h: u32, fmt: ash::vk::Format, place: crate::present::planes::Place, over: &[crate::present::planes::Layer], log: &mut dyn FnMut(&str)) -> bool {
         let text = self.lingering(Instant::now()).then(|| self.line_counts());
         let line = text.as_ref().map(|(t, done, total)| (t.as_str(), *done, *total));
         let mut win = std::mem::take(&mut self.hold.window);
-        let shown = win.show(&self.d, &|f| self.queue_call(f), crate::present::Source::Title { src, w, h, fmt, line }, log);
+        let shown = win.show(&self.d, &|f| self.queue_call(f), crate::present::Source::Title { src, w, h, fmt, line, place, over }, log);
         self.hold.window = win;
         shown
     }

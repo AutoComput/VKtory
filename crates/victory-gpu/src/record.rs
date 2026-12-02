@@ -114,6 +114,9 @@ pub enum Entry {
     Execute = 100,
     Signal = 101,
     Wait = 102,
+    /// `PresentX`: planes (u32), the plane descriptions, plane 0's resources, then (when the
+    /// descriptions were read at their 72-byte stride) the stride and each plane's resources,
+    /// source rectangle and placement (queue/planes.rs).
     Present = 103,
     CopyPageMappings = 104,
     /// `CopyPageMappings` with each batch's ranges after the arguments

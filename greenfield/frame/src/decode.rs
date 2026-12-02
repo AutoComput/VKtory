@@ -92,7 +92,8 @@ pub enum Call<'a> {
     Execute { lists: Vec<Obj> },
     Signal { fence: Obj, value: u64 },
     Wait { fence: Obj, value: u64 },
-    Present { planes: u32, params: Option<&'a [u8]>, resources: Vec<Obj> },
+    /// `resources`: plane 0's; `each`: every plane recorded (`crate::planes`).
+    Present { planes: u32, params: Option<&'a [u8]>, resources: Vec<Obj>, each: Vec<crate::planes::PresentPlane> },
     CopyPageMappings,
     CopyPageMappingsRanges { count: u32, batches: Option<&'a [u8]>, ranges: Vec<Option<&'a [u8]>>, pool: u64, pool_pages: u32, flags: u32 },
     CreateCbv { desc: Option<&'a [u8]>, handle: u64 },
@@ -364,7 +365,9 @@ pub fn decode_call<'a>(entry: u16, this: u64, args: &'a [u8]) -> Result<CallRec<
         Present => {
             let planes = a.u32();
             let params = a.bytes();
-            Call::Present { planes, params, resources: u64s(a.bytes()) }
+            let resources = u64s(a.bytes());
+            let each = crate::planes::read(planes, params, &resources, &mut a);
+            Call::Present { planes, params, resources, each }
         }
         CopyPageMappings => Call::CopyPageMappings,
         CopyPageMappingsRanges => {

@@ -35,6 +35,7 @@ pub mod issues;
 pub mod logb;
 pub mod objects;
 pub mod passes;
+pub mod planes;
 pub mod rd;
 pub mod texture;
 pub mod tiling;
