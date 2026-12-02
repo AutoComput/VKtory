@@ -180,7 +180,8 @@ pub(crate) const STORES_BY_ADDRESS: usize = 6;
 
 /// `VKB_OWNED_TEST` (debug, for telling apart what a wrong picture with owned copies comes from):
 /// 1 = a GPU copy into an owned block is not recorded into the host pages as well; 2 = blocks GPU
-/// copies write into get no copy (they stay host memory).
+/// copies write into get no copy (they stay host memory); 3, 4, 5, 6 = the same for unordered views,
+/// buffers made for unordered access, textures the GPU writes, stores by address.
 fn owned_test() -> u8 {
     static T: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *T.get_or_init(|| crate::envc!("VKB_OWNED_TEST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
@@ -510,7 +511,7 @@ impl crate::VulkanBackend {
 
     /// `why`: an index into `Policy::WHY` (the line's counts).
     pub(crate) fn vc_gpu_writes(&mut self, addr: u64, len: u64, why: usize) {
-        let own = Policy::OWNED_WHY.contains(&why) && !(why == Policy::COPIES && owned_test() == 2) && self.vc_owned();
+        let own = Policy::OWNED_WHY.contains(&why) && [(2, Policy::COPIES), (3, Policy::UNORDERED), (4, Policy::UA_BUFFERS), (5, Policy::GPU_TEXTURES), (6, 6)].iter().all(|&(t, w)| !(why == w && owned_test() == t)) && self.vc_owned();
         if own {
             self.vc.gpu_owned.extend(blocks_of(addr, len));
         }
