@@ -178,6 +178,14 @@ const WHYS: usize = 7;
 /// `Policy::WHY` index: an op of a program that stores by address (addrstores.rs).
 pub(crate) const STORES_BY_ADDRESS: usize = 6;
 
+/// `VKB_OWNED_TEST` (debug, for telling apart what a wrong picture with owned copies comes from):
+/// 1 = a GPU copy into an owned block is not recorded into the host pages as well; 2 = blocks GPU
+/// copies write into get no copy (they stay host memory).
+fn owned_test() -> u8 {
+    static T: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *T.get_or_init(|| crate::envc!("VKB_OWNED_TEST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
 fn blocks_of(addr: u64, len: u64) -> std::ops::Range<u64> {
     addr / PAGE..(addr.saturating_add(len.max(1)) + PAGE - 1) / PAGE
 }
@@ -502,7 +510,7 @@ impl crate::VulkanBackend {
 
     /// `why`: an index into `Policy::WHY` (the line's counts).
     pub(crate) fn vc_gpu_writes(&mut self, addr: u64, len: u64, why: usize) {
-        let own = Policy::OWNED_WHY.contains(&why) && self.vc_owned();
+        let own = Policy::OWNED_WHY.contains(&why) && !(why == Policy::COPIES && owned_test() == 2) && self.vc_owned();
         if own {
             self.vc.gpu_owned.extend(blocks_of(addr, len));
         }
@@ -523,7 +531,7 @@ impl crate::VulkanBackend {
     /// source and write different memory; the op's barriers follow.
     pub(crate) fn vc_copied(&mut self, cb: ash::vk::CommandBuffer, src: ash::vk::Buffer, src_offset: u64, dst: u64, len: u64) {
         self.vc_gpu_writes(dst, len, Policy::COPIES);
-        if !self.vc_owned() {
+        if !self.vc_owned() || owned_test() == 1 {
             return;
         }
         let Some(t) = self.tm.as_ref() else { return };
