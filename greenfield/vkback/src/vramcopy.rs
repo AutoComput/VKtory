@@ -646,6 +646,26 @@ impl crate::VulkanBackend {
         }
     }
 
+    /// A fill of `len` bytes of `word` at title address `dst` was recorded into `cb` (a UAV clear of
+    /// a buffer view): the GPU writes there through an unordered view ([`Policy::UNORDERED`]). With
+    /// owned copies, the pieces of `dst` that show one get the same fill in their host pages, as
+    /// [`Self::vc_copied`] does for copies.
+    pub(crate) fn vc_filled(&mut self, cb: ash::vk::CommandBuffer, dst: u64, len: u64, word: u32) {
+        self.vc_gpu_writes(dst, len, Policy::UNORDERED);
+        if !self.vc_owned() || owned_test() == 3 {
+            return;
+        }
+        let Some(t) = self.tm.as_ref() else { return };
+        for (buf, off, _, n) in t.m.shadow_home(dst as usize, len) {
+            if !off.is_multiple_of(4) || !n.is_multiple_of(4) {
+                umem::loud::fail("vkback: UAV clear: a host piece not on 4 bytes is not filled", || format!("{dst:#x} offset {off:#x} len {n}"));
+                continue;
+            }
+            // SAFETY: `cb` is recording; `buf` a live chunk's buffer (umem keeps it until the reader's work recorded so far is done).
+            unsafe { self.vk.cmd_fill_buffer(cb, buf, off, n, word) };
+        }
+    }
+
     /// The title address of root view `slot` (`listrec`'s `root_view`); an unordered one (`kind`
     /// 'u') is a GPU write from there to the end of the buffer resource that holds it (its own
     /// length is not known here), or of the block it begins in when no buffer resource holds it.

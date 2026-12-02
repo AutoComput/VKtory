@@ -31,6 +31,7 @@ mod liststage;
 mod slots;
 mod storestart;
 mod present;
+mod uavclear;
 pub use liststage::{Decoded, Decoder};
 use liststage::Item;
 
@@ -1197,6 +1198,7 @@ impl Live {
                     let t = self.target(&c.targets, handle, true, seq);
                     self.be.clear_dsv(t, flags, depth, stencil, &rects)
                 }
+                Call::ClearUav { float, resource, cpu_words, gpu_words, values, rects, .. } => self.clear_uav(seq, float, resource, [cpu_words, gpu_words], values, &rects),
                 Call::ExecuteIndirect { signature, max, args, offset, count, count_offset } => {
                     self.obj(signature, seq);
                     self.obj(args, seq);

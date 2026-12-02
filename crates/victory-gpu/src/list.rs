@@ -430,6 +430,52 @@ pub(crate) extern "system" fn clear_dsv(
     changed(this);
 }
 
+/// `ClearUnorderedAccessViewUint(gpu handle, cpu handle, resource, values, rect count, rects)`
+/// (0x1a8): vkback clears the view the CPU handle's slot names, writing the low bits of each value
+/// to its channel (D3D12's rule for this method).
+pub(crate) extern "system" fn clear_uav_uint(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    clear_uav(this, false, gpu, cpu, resource, values, count, rects);
+}
+
+/// `ClearUnorderedAccessViewFloat` (0x1b0): as [`clear_uav_uint`], the values converted to the
+/// view's format.
+pub(crate) extern "system" fn clear_uav_float(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [f32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    clear_uav(this, true, gpu, cpu, resource, values.cast(), count, rects);
+}
+
+/// Records a UAV clear with the words of both handles' slots as the call reads them: the title may
+/// write another view into either slot before vkback runs the list.
+#[allow(clippy::too_many_arguments)] // the method's own arguments
+fn clear_uav(this: This, float: bool, gpu: u64, cpu: u64, resource: This, values: *const [u32; 4], count: u32, rects: *const Rect) {
+    #[cfg(windows)]
+    {
+        use crate::record::{Bytes, Entry};
+        // SAFETY: a non-null handle is a descriptor slot the title passes (32 bytes).
+        let words = |h: u64| if h == 0 { [0u32; 3] } else { unsafe { (h as *const [u32; 3]).read_unaligned() } };
+        let slots = [words(cpu), words(gpu)];
+        let entry = if float { Entry::ClearUavFloat } else { Entry::ClearUavUint };
+        crate::record::call!(entry, this, gpu, cpu, resource, Bytes::of(slots.as_ptr(), 2), Bytes::of(values, 1), count, Bytes::of(rects, count as usize));
+    }
+    let _ = (float, gpu, cpu, resource, values, count, rects);
+    changed(this);
+}
+
 pub(crate) extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     #[cfg(windows)]
     crate::record::call!(crate::record::Entry::CopyMemory, this, dst, src, len, _flags);
@@ -937,7 +983,7 @@ pub(crate) extern "system" fn write64(this: This, address: u64, value: u64, _flu
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 54] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -978,6 +1024,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (50, state::targets as *const ()),            // 0x190
     (51, clear_dsv as *const ()),                 // 0x198
     (52, clear_rtv as *const ()),                 // 0x1a0
+    (53, clear_uav_uint as *const ()),            // 0x1a8
+    (54, clear_uav_float as *const ()),           // 0x1b0
     (59, execute_indirect as *const ()),          // 0x1d8 indirect
     (60, copy_memory as *const ()),               // 0x1e0
     (68, state::depth_bounds as *const ()),       // 0x220 depth bounds
@@ -1101,6 +1149,18 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    /// ClearUnorderedAccessViewUint and ...Float sit after ClearRenderTargetView, at the same
+    /// slots in both list layouts (AMD's upscaler calls 0x1a8 on the newer one).
+    #[test]
+    fn uav_clears_sit_after_the_target_clears() {
+        for newer in [false, true] {
+            let t = list_table(newer);
+            assert_eq!(t[0x1a0 / 8], clear_rtv as *const ());
+            assert_eq!(t[0x1a8 / 8], clear_uav_uint as *const ());
+            assert_eq!(t[0x1b0 / 8], clear_uav_float as *const ());
+        }
     }
 
     /// An offset near `u64::MAX` must not overflow and write outside the

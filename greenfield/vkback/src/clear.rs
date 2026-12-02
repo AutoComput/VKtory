@@ -4,6 +4,8 @@
 
 use crate::fmt;
 use ash::vk;
+
+mod uavclear;
 use frame::backend::TargetRef;
 
 /// What vkd3d-proton makes of the four floats ClearRenderTargetView takes, for a view of format

@@ -149,6 +149,10 @@ pub trait Backend {
     fn execute_indirect(&mut self, _sig: Id, _max: u32, _args: Id, _args_offset: u64, _count: Id, _count_offset: u64) {}
     fn clear_rtv(&mut self, _target: TargetRef, _color: [f32; 4], _rects: &[Rect]) {}
     fn clear_dsv(&mut self, _target: TargetRef, _flags: u32, _depth: f32, _stencil: u8, _rects: &[Rect]) {}
+    /// `ClearUnorderedAccessViewUint` (`float` false: the values' low bits per channel) or
+    /// `...Float` (`values` are float bits): `view` is what the CPU handle's slot named at the call
+    /// (`None`: no view), `resource` the call's own resource argument.
+    fn clear_uav(&mut self, _view: Option<crate::views::ViewRef<'_>>, _resource: Id, _values: [u32; 4], _float: bool, _rects: &[Rect]) {}
     fn copy_buffer_region(&mut self, _dst: Id, _dst_offset: u64, _src: Id, _src_offset: u64, _len: u64) {}
     fn copy_texture_region(&mut self, _dst: Option<TexLoc>, _x: u32, _y: u32, _z: u32, _src: Option<TexLoc>, _b: Option<Box3>) {}
     fn copy_resource(&mut self, _dst: Id, _src: Id) {}

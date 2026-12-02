@@ -69,6 +69,10 @@ pub enum Call<'a> {
     Targets { count: u32, handles: Vec<u64>, single: bool, depth: Option<u64> },
     ClearDsv { handle: u64, flags: u32, depth: f32, stencil: u8, rects: Vec<Rect> },
     ClearRtv { handle: u64, color: [f32; 4], rects: Vec<Rect> },
+    /// `ClearUnorderedAccessViewUint` (`float` false) or `...Float`: the handles, the resource, the
+    /// words of the CPU handle's slot and of the GPU handle's as the call read them, the values
+    /// (integers, or float bits), the rects.
+    ClearUav { float: bool, gpu: u64, cpu: u64, resource: Obj, cpu_words: [u32; 3], gpu_words: [u32; 3], values: [u32; 4], rects: Vec<Rect> },
     /// `args` and `count` are resource objects, not addresses.
     ExecuteIndirect { signature: Obj, max: u32, args: Obj, offset: u64, count: Obj, count_offset: u64 },
     CopyMemory { dst: u64, src: u64, len: u64, flags: u32 },
@@ -296,6 +300,23 @@ pub fn decode_call<'a>(entry: u16, this: u64, args: &'a [u8]) -> Result<CallRec<
             let _n = a.u32();
             Call::ClearRtv { handle, color, rects: rects(a.bytes()) }
         }
+        ClearUavUint | ClearUavFloat => {
+            let (gpu, cpu, resource) = (a.u64(), a.u64(), a.u64());
+            let w = u32s(a.bytes());
+            let word = |i: usize| w.get(i).copied().unwrap_or(0);
+            let v = u32s(a.bytes());
+            let _n = a.u32();
+            Call::ClearUav {
+                float: e == ClearUavFloat,
+                gpu,
+                cpu,
+                resource,
+                cpu_words: [word(0), word(1), word(2)],
+                gpu_words: [word(3), word(4), word(5)],
+                values: [0, 1, 2, 3].map(|i| v.get(i).copied().unwrap_or(0)),
+                rects: rects(a.bytes()),
+            }
+        }
         ExecuteIndirect => Call::ExecuteIndirect {
             signature: a.u64(),
             max: a.u32(),
@@ -516,6 +537,53 @@ pub fn decode_create<'a>(
     }
     let addresses = addresses.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
     Ok(CreateRec { entry: e, this, made, addresses, create, leftover: a.rest() })
+}
+
+#[cfg(test)]
+mod clear_uav_tests {
+    use super::*;
+
+    /// The arguments as victory-gpu's `list::clear_uav` records them (record.rs `Arg`: integers at
+    /// their size, memory as its length and bytes, null as `u32::MAX`).
+    fn args(slots: &[[u32; 3]; 2], values: [u32; 4], rects: Option<&[[i32; 4]]>) -> Vec<u8> {
+        let mut a = vec![];
+        for x in [0x6000_0040u64, 0x5000_0020, 0x2c0_1d00] {
+            a.extend_from_slice(&x.to_le_bytes());
+        }
+        let mem = |a: &mut Vec<u8>, words: &[u32]| {
+            a.extend_from_slice(&(4 * words.len() as u32).to_le_bytes());
+            words.iter().for_each(|w| a.extend_from_slice(&w.to_le_bytes()));
+        };
+        mem(&mut a, slots.as_flattened());
+        mem(&mut a, &values);
+        a.extend_from_slice(&(rects.map_or(0, |r| r.len() as u32)).to_le_bytes());
+        match rects {
+            Some(r) => mem(&mut a, &r.as_flattened().iter().map(|&v| v as u32).collect::<Vec<_>>()),
+            None => a.extend_from_slice(&u32::MAX.to_le_bytes()),
+        }
+        a
+    }
+
+    #[test]
+    fn reads_both_clears_with_their_slots_values_and_rects() {
+        let tag = u32::from_le_bytes(*b"vVIE");
+        let slots = [[tag, 7, 3], [tag, 9, 1]];
+        let a = args(&slots, [1, 2, 3, 0xffff_ffff], None);
+        let r = decode_call(Entry::ClearUavUint as u16, 0x77, &a).unwrap();
+        assert_eq!(r.leftover, 0);
+        assert_eq!(
+            r.call,
+            Call::ClearUav { float: false, gpu: 0x6000_0040, cpu: 0x5000_0020, resource: 0x2c0_1d00, cpu_words: slots[0], gpu_words: slots[1], values: [1, 2, 3, 0xffff_ffff], rects: vec![] }
+        );
+        let values = [0.5f32, 1.0, 0.0, -2.0].map(f32::to_bits);
+        let a = args(&slots, values, Some(&[[0, 0, 16, 8], [4, 4, 5, 5]]));
+        let r = decode_call(Entry::ClearUavFloat as u16, 0x77, &a).unwrap();
+        assert_eq!(r.leftover, 0);
+        let Call::ClearUav { float, values: v, rects, .. } = r.call else { panic!("{:?}", r.call) };
+        assert!(float);
+        assert_eq!(v, values);
+        assert_eq!(rects, vec![Rect { left: 0, top: 0, right: 16, bottom: 8 }, Rect { left: 4, top: 4, right: 5, bottom: 5 }]);
+    }
 }
 
 #[cfg(test)]
