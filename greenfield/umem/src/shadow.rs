@@ -204,6 +204,14 @@ impl Memory {
         }
     }
 
+    /// How many more blocks can get a copy under the limit: free and resting slots, and the slots
+    /// of the slabs not made yet.
+    pub fn shadow_room(&self) -> u64 {
+        let st = self.lock_state();
+        let slots: u64 = st.shadow.slabs.iter().map(|s| s.free.len() as u64).sum::<u64>() + st.shadow.resting.len() as u64;
+        slots + (limit() / SLAB).saturating_sub(st.shadow.slabs.len() as u64) * u64::from(SLOTS)
+    }
+
     /// Lets go of the copy of block `key`: every address it is bound at shows the host pages again.
     pub(crate) fn shadow_drop(&self, st: &mut State, key: (u32, u64)) {
         let Some(e) = st.shadow.blocks.remove(&key) else { return };

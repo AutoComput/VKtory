@@ -75,6 +75,8 @@ pub(crate) trait Shadows {
     fn shows_copy(&self, a: u64) -> bool;
     /// The copies umem holds (`Stats::shadow_blocks`).
     fn held(&self) -> u64;
+    /// How many more blocks fit under umem's limit (`shadow_room`).
+    fn room(&self) -> u64;
 }
 
 impl Shadows for crate::tmem::TitleMemory {
@@ -92,6 +94,10 @@ impl Shadows for crate::tmem::TitleMemory {
 
     fn held(&self) -> u64 {
         self.m.stats().shadow_blocks
+    }
+
+    fn room(&self) -> u64 {
+        self.m.shadow_room()
     }
 }
 
@@ -400,13 +406,17 @@ impl Policy {
         }
         let n = m.promote(&ranges, gpu);
         self.copied += n;
+        // None copied although there is room: these blocks cannot be copied now (not a whole
+        // block at their address, or not bindable). They cool like the ones left out of a batch
+        // that copied some, so the armed blocks behind them get their turn.
+        let refused = n == 0 && m.room() >= take.len() as u64;
         // Every block got its own copy, or umem is asked which show one.
         let all = n as usize == take.len();
         for &(b, h) in take {
             if all || m.shows_copy(b * PAGE) {
                 self.blocks.insert(b, St::Copied(h));
-            } else if n == 0 {
-                // Nothing fits (or these cannot be copied): they stay watched, tried again later.
+            } else if n == 0 && !refused {
+                // Nothing fits: they stay watched, tried again later.
                 self.full = Some(now);
                 if self.carry() {
                     self.blocks.insert(b, St::Armed(h));
@@ -703,6 +713,10 @@ mod tests {
 
         fn held(&self) -> u64 {
             self.shown.len() as u64
+        }
+
+        fn room(&self) -> u64 {
+            0
         }
     }
 
