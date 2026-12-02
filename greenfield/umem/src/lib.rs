@@ -24,6 +24,7 @@ mod shadow;
 mod shadowcarry;
 mod chunksrc;
 mod fault;
+pub mod card;
 pub mod timeline;
 
 use ash::vk;
@@ -278,6 +279,8 @@ struct Chunk {
     dedicated: bool,
     /// Blocks of it that have a VRAM copy (`shadow`).
     shadowed: u32,
+    /// A card chunk (`card`): the title address its driver mapping lies at; 0 for every other chunk.
+    card: usize,
 }
 
 struct ExtentState { block_off: u64, len: u64, chunk: u32, chunk_off: u64 }
@@ -906,7 +909,7 @@ impl Memory {
         bindlog::line(format_args!("chunk new {id} mem={:#x} buf={:#x} da={da:#x} size={size:#x} {kind:?}",
             vk::Handle::as_raw(memory), vk::Handle::as_raw(buffer)));
         st.chunks.insert(id, Chunk { kind, memory, buffer, fd, size, device_address: da,
-            free: FreeList::new(size), dedicated, shadowed: 0 });
+            free: FreeList::new(size), dedicated, shadowed: 0, card: 0 });
         st.by_kind[kind.index()].push(id);
         self.held[kind.index()].fetch_add(size, Relaxed);
         st.stats.chunks_created += 1;

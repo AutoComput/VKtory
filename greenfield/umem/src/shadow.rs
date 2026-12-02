@@ -82,6 +82,8 @@ pub(crate) fn block_at(st: &State, a: usize) -> Option<(u32, u64)> {
     let (&ms, m) = st.maps.range(..=a).next_back()?;
     if a + BLOCK as usize > ms + m.len as usize { return None; }
     let off = m.chunk_off + (a - ms) as u64;
+    // Card memory is the only copy of its bytes (`card`): never copied.
+    if st.chunks.get(&m.chunk).is_some_and(|c| c.card != 0) { return None; }
     (a as u64 % BLOCK == 0 && off % BLOCK == 0 && bindable(a as u64 >> WIN_SHIFT)).then_some((m.chunk, off))
 }
 

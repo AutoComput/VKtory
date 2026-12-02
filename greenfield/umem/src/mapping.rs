@@ -131,6 +131,7 @@ impl Memory {
         let requested = kind;
         let kind = self.cfg.force_kind.unwrap_or(kind);
         Self::check_range(addr, len)?;
+        crate::card::refuse(addr, len)?;
         let end = addr + len as usize;
         let st = self.lock_state();
         let mut st = self.wait_for(st, |st| st.range_free(addr, end));
@@ -237,6 +238,7 @@ impl Memory {
     pub fn view(&self, block: &Block, offset: u64, len: u64, at: usize) -> Result<()> {
         let _send = self.send_after(); // binds this prepared go out after the lock (binds.rs `send`)
         Self::check_range(at, len)?;
+        crate::card::refuse(at, len)?;
         if !offset.is_multiple_of(PAGE) || offset.checked_add(len).is_none_or(|e| e > block.len) {
             return Err(Error::Invalid("view outside block / unaligned offset"));
         }
@@ -263,6 +265,7 @@ impl Memory {
     pub fn unview(&self, at: usize, len: u64) -> Result<()> {
         let _send = self.send_after(); // binds this prepared go out after the lock (binds.rs `send`)
         Self::check_range(at, len)?;
+        crate::card::refuse(at, len)?;
         let end = at + len as usize;
         let st = self.lock_state();
         let mut st = self.wait_for(st, |st| st.range_free(at, end));
@@ -360,7 +363,13 @@ impl Memory {
             };
             let n = (out.len() - done).min(ms + m.len as usize - a);
             let off = m.chunk_off + (a - ms) as u64;
-            let fd = st.chunks[&m.chunk].fd;
+            let (fd, card) = (st.chunks[&m.chunk].fd, st.chunks[&m.chunk].card);
+            if card != 0 {
+                // Card memory: through its own mapping (26 MB/s; the callers read a few bytes).
+                Self::card_read(card, off, &mut out[done..done + n]);
+                done += n;
+                continue;
+            }
             let _t = crate::span!("sys read_backing");
             let dst = out[done..].as_mut_ptr();
             // SAFETY: `n` bytes of our own chunk, through a temporary view of it (`os::peek`).
@@ -422,6 +431,7 @@ impl Memory {
     fn pool_view_with(&self, pool: Pool, offset: u64, len: u64, at: usize, want: Option<Kind>, cpu: bool) -> Result<()> {
         let _send = self.send_after(); // binds this prepared go out after the lock (binds.rs `send`)
         Self::check_range(at, len)?;
+        crate::card::refuse(at, len)?;
         // Chunks made outside the lock for this view: (pool chunk index, objects, kind got).
         let mut made: Vec<(usize, crate::RawChunk, Kind)> = Vec::new();
         let result = loop {
