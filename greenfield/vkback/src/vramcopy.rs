@@ -14,9 +14,11 @@
 //! ([`Policy::armed`]), so no CPU write between the request and the guard goes unseen.
 //!
 //! What this rests on: GPU writes into title memory go to a resource created for them (render
-//! target, depth or unordered access), through an unordered view (in a table or a root view), or
-//! through a copy this backend records. A shader store by address into any other memory would land
-//! in a copy and be lost.
+//! target, depth or unordered access), through an unordered view (in a table or a root view),
+//! through a copy this backend records, or by address from a program victory-gpu flags as storing
+//! by address, at the addresses its op is handed (addrstores.rs). A store by address at an address
+//! the program reads out of memory, into memory none of these name, would land in a copy and be
+//! lost.
 
 use crate::fx::{HashMap, HashSet};
 use crate::texwatch::{GUARD_REQUESTS, PAGE, REPORT, UNGUARD};
@@ -105,7 +107,9 @@ pub(crate) struct Policy {
     full: Option<Instant>,
     last_line: Option<Instant>,
     /// Blocks in `wet` by what first wrote them (`WHY`).
-    wet_why: [u64; 6],
+    wet_why: [u64; WHYS],
+    /// Pipelines that store by address and the targets their ops were handed (addrstores.rs).
+    pub(crate) by_address: crate::addrstores::AddrStores,
     /// (on, carry) in place of `VKB_VRAM_COPY` (tests).
     mode: Option<(bool, bool)>,
     pub(crate) copied: u64,
@@ -144,15 +148,25 @@ fn textures_dry() -> bool {
     *ON.get_or_init(|| crate::envc!("VKB_VRAM_COPY").is_ok_and(|v| v.trim() == "4"))
 }
 
+/// Reasons a block is GPU-written (`Policy::WHY`).
+const WHYS: usize = 7;
+/// `Policy::WHY` index: an op of a program that stores by address (addrstores.rs).
+pub(crate) const STORES_BY_ADDRESS: usize = 6;
+
 fn blocks_of(addr: u64, len: u64) -> std::ops::Range<u64> {
     addr / PAGE..(addr.saturating_add(len.max(1)) + PAGE - 1) / PAGE
 }
 
 impl Policy {
-    pub(crate) const WHY: [&'static str; 6] = ["unordered views", "copies", "readbacks, queries, labels", "textures in place", "buffers made for unordered access", "textures the GPU writes"];
+    pub(crate) const WHY: [&'static str; WHYS] = ["unordered views", "copies", "readbacks, queries, labels", "textures in place", "buffers made for unordered access", "textures the GPU writes", "stores by address"];
 
     fn on(&self) -> bool {
         self.mode.map_or_else(on, |m| m.0)
+    }
+
+    /// Whether the policy makes copies at all (`VKB_VRAM_COPY`).
+    pub(crate) fn enabled(&self) -> bool {
+        self.on()
     }
 
     fn carry(&self) -> bool {
@@ -411,8 +425,9 @@ impl Policy {
                     St::Hot(_) => h += 1,
                 }
             }
-            return Some(format!("vram copies: blocks copied {c} ({} MB; umem holds {}), watched {w}, written lately {h}, GPU-written {} ({}), pages GPU-written {}; copies made {} let go {} refreshed {} in {} calls",
-                c * PAGE >> 20, m.held(), self.wet.len(), Self::WHY.iter().zip(self.wet_why).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", "), self.wet_backing.len(), self.copied, self.let_go, self.refreshed[0], self.refreshed[1]));
+            return Some(format!("vram copies: blocks copied {c} ({} MB; umem holds {}), watched {w}, written lately {h}, GPU-written {} ({}), pages GPU-written {}; copies made {} let go {} refreshed {} in {} calls; stores by address: targets registered by buffer {}, by texture {}, by reach {}",
+                c * PAGE >> 20, m.held(), self.wet.len(), Self::WHY.iter().zip(self.wet_why).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", "), self.wet_backing.len(), self.copied, self.let_go, self.refreshed[0], self.refreshed[1],
+                self.by_address.counts[0], self.by_address.counts[1], self.by_address.counts[2]));
         }
         None
     }
@@ -452,8 +467,12 @@ impl crate::VulkanBackend {
     /// may write (render target, depth, unordered access) never gets a copy. With `VKB_VRAM_COPY=4`
     /// a texture it may write is left out of that: the texture has memory of its own in the arena,
     /// and what writes its title memory registers itself (an image bound in place, a write-back of
-    /// its texels, a copy or readback into it). Stores by address into such memory do not register.
+    /// its texels, a copy or readback into it, a store by address at an address an op is handed:
+    /// addrstores.rs registers the whole texture then).
     pub(crate) fn vc_resource(&mut self, addr: u64, size: u64, buffer: bool, flags: u32) {
+        if self.vc.on() {
+            self.vc.by_address.resource(addr, size, !buffer && flags & 7 != 0);
+        }
         if flags & 7 != 0 && !study() && (buffer || !textures_dry()) {
             self.vc_gpu_writes(addr, size, if buffer { 4 } else { 5 });
         } else if buffer {
@@ -572,6 +591,28 @@ mod tests {
         p.tick(&f);
         assert_eq!(*f.asked.borrow(), vec![((0x10 * PAGE) as usize, PAGE)]);
         assert!(matches!(p.seen(0x10), Seen::Copied));
+    }
+
+    #[test]
+    fn a_copied_block_a_store_by_address_may_reach_loses_its_copy_and_gets_none_again() {
+        let mut f = Fake { copies: 1, ..Fake::default() };
+        f.shown.insert(0x10);
+        let mut p = policy(true);
+        p.reads(0x10 * PAGE, PAGE, &|_| None);
+        p.armed(&[(0x10 * PAGE, PAGE)], &|_| None);
+        p.tick(&f);
+        assert!(matches!(p.seen(0x10), Seen::Copied));
+        // An op that stores by address is handed an address in it: the copy goes before the op runs.
+        let gone = p.gpu_writes(0x10 * PAGE + 0x100, 2 * PAGE, STORES_BY_ADDRESS, &|_| None);
+        assert_eq!(gone, vec![((0x10 * PAGE) as usize, 3 * PAGE)]);
+        assert!(matches!(p.seen(0x10), Seen::Wet(STORES_BY_ADDRESS)));
+        assert_eq!(Policy::WHY[STORES_BY_ADDRESS], "stores by address");
+        assert_eq!(p.wet_why[STORES_BY_ADDRESS], 3);
+        // Read again through a new view: not watched, so never copied.
+        p.out.clear();
+        p.reads(0x10 * PAGE, 4 * PAGE, &|_| None);
+        assert!(matches!(p.seen(0x12), Seen::Wet(STORES_BY_ADDRESS)));
+        assert_eq!(p.out, vec![(0x13 * PAGE, PAGE | REPORT)], "only the block past the store's range is watched");
     }
 
     #[test]

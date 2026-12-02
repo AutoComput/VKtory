@@ -35,6 +35,7 @@ mod dispatch_threads;
 /// title memory for the run (`memory_flat.rs`).
 #[path = "memory_flat.rs"]
 mod memory_flat;
+pub use memory_flat::stores_by_address;
 
 /// Lane-branch regions whose LDS accesses only raise a flag (see [`lds_meetings`]).
 #[path = "lds_flags.rs"]

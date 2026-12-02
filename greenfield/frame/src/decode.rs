@@ -121,11 +121,10 @@ pub enum Call<'a> {
     ViewShape { number: u32, shape: Option<&'a [u8]> },
     /// An entry freed with its resource: its new generation.
     ViewForget { i: u32, generation: u32 },
-    /// Live: victory-gpu's builder decision for a pipeline (`pipeline::of_builder`).
-    /// victory-gpu's decisions at a pipeline's creation (`pipeline.rs` `hand_out`): a stage of the
-    /// structure builder; its programs can store by address; the root parameters they read as root
-    /// UAVs (a bit per slot). Records from before the last two read as (builder, builder, 0).
-    PipelineBuilder { pipeline: u64, builder: bool },
+    /// Live: victory-gpu's decisions at a pipeline's creation (`pipeline.rs` `hand_out`, a flags
+    /// word): bit 0 a stage of the structure builder (`of_builder`), bit 1 a program that may store
+    /// to title memory by address (`of_by_address`).
+    PipelineBuilder { pipeline: u64, builder: bool, by_address: bool },
 }
 
 /// A decoded object creation's arguments.
@@ -381,7 +380,7 @@ pub fn decode_call<'a>(entry: u16, this: u64, args: &'a [u8]) -> Result<CallRec<
         ViewForget => Call::ViewForget { i: a.u32(), generation: a.u32() },
         PipelineBuilder => {
             let (pipeline, flags) = (a.u64(), a.u32());
-            Call::PipelineBuilder { pipeline, builder: flags & 1 != 0 }
+            Call::PipelineBuilder { pipeline, builder: flags & 1 != 0, by_address: flags & 2 != 0 }
         }
         other => return Err(DecodeError::WrongKind(other)),
     };
@@ -523,13 +522,16 @@ pub fn decode_create<'a>(
 mod pipeline_builder_tests {
     use super::*;
 
-    /// victory-gpu `pipeline.rs` `hand_out` writes pipeline (u64), flags (u32: bit 0 a builder stage).
+    /// victory-gpu `pipeline.rs` `hand_out` writes pipeline (u64), flags (u32: bit 0 a builder
+    /// stage, bit 1 stores by address).
     #[test]
-    fn reads_the_builder_flag() {
-        let mut a = 0x5b09_d440u64.to_le_bytes().to_vec();
-        a.extend_from_slice(&1u32.to_le_bytes());
-        let r = decode_call(Entry::PipelineBuilder as u16, 0, &a).unwrap();
-        assert_eq!(r.call, Call::PipelineBuilder { pipeline: 0x5b09_d440, builder: true });
-        assert_eq!(r.leftover, 0);
+    fn reads_the_builder_flags() {
+        for (flags, builder, by_address) in [(1u32, true, false), (3, true, true), (2, false, true), (0, false, false)] {
+            let mut a = 0x5b09_d440u64.to_le_bytes().to_vec();
+            a.extend_from_slice(&flags.to_le_bytes());
+            let r = decode_call(Entry::PipelineBuilder as u16, 0, &a).unwrap();
+            assert_eq!(r.call, Call::PipelineBuilder { pipeline: 0x5b09_d440, builder, by_address });
+            assert_eq!(r.leftover, 0);
+        }
     }
 }

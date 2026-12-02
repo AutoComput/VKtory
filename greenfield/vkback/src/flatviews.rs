@@ -9,7 +9,8 @@
 //! 1)` in it; slot `mem_base + FLAT_VIEWS` stays the null view (an address past the window), and
 //! slot `mem_base + FLAT_PAST` is a small host-visible buffer where shaders count such accesses
 //! with a recent address, per shader (`past_report`, every `PAST_EVERY` presents: rule 5/32). The window never moves, so
-//! the views are written once, at setup.
+//! the views are written once, at setup. A store through these views reaches no descriptor the VRAM-copy policy sees:
+//! an op of a program that stores by address registers the memory at the addresses it is handed (addrstores.rs).
 //!
 //! This replaces the t254 directory (title page -> copy number and offset), the copies' views (one
 //! per umem chunk, rewritten as chunks came and went), the u253 missing-page notes and the

@@ -36,6 +36,24 @@ pub(super) fn memory_reads_read_only(native: &NativeProgram, p: &Program) -> boo
         })
 }
 
+/// Whether console program `native` may store to title memory by address, for the host (victory-gpu
+/// sends it with the pipeline, vkback registers what such an op may write): it has a spilled
+/// user-data table (the structure builder, which stores through its root views by address), a
+/// `global_store_*`, `global_atomic_*`, `flat_store_*` or `flat_atomic_*`, or code that does not
+/// decode. False exactly where [`memory_reads_read_only`] holds, apart from flat stores and code
+/// that does not decode, which count here.
+pub fn stores_by_address(native: &NativeProgram) -> bool {
+    if crate::spill::is_spilled(native) {
+        return true;
+    }
+    let Ok(code) = crate::gfx10::decode(&native.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        i.name().is_some_and(|n| ["global_store_", "global_atomic_", "flat_store_", "flat_atomic_"].iter().any(|p| n.starts_with(p)))
+    })
+}
+
 /// Dwords of a `global_load_dword*`.
 fn dwords(name: &str) -> Option<u8> {
     match name.strip_prefix("global_load_")? {

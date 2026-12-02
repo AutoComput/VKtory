@@ -34,6 +34,7 @@ pub mod present;
 pub mod hotkey;
 pub mod texwatch;
 mod vramcopy;
+mod addrstores;
 mod opmem;
 mod msdebug;
 pub mod backoff;
@@ -1861,15 +1862,6 @@ impl VulkanBackend {
         self.timeline
     }
 
-    /// Live: victory-gpu's decisions for pipeline `id` (`Call::PipelineBuilder`).
-    pub fn set_builder(&mut self, id: u64, builder: bool) {
-        if builder {
-            self.builders.insert(id);
-        } else {
-            self.builders.remove(&id);
-        }
-    }
-
     /// After a lost device: frees what recording holds (ended and in-flight command buffers,
     /// setup work and its buffers); nothing runs on this device any more.
     pub fn release_after_loss(&mut self) {
@@ -2299,7 +2291,7 @@ impl VulkanBackend {
     /// The push block the shader expects: root descriptor VAs, then user data.
     fn push_block(&mut self, stage: Stage, trs: &[Translated]) -> ([u32; 64], usize) {
         let (mut w, mut len) = ([0u32; 64], 0usize);
-        if opmem::on() { self.op_mem(stage, trs); }
+        self.op_stores(stage, trs);
         for tr in trs {
             self.push_one(stage, tr, &mut w);
             len = len.max(tr.push_base as usize + 2 * tr.roots.len() + tr.user_dwords as usize);

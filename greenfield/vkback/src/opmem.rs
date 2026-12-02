@@ -11,7 +11,9 @@
 //!
 //! What the listing holds, as the op is recorded: the root descriptors the shaders take, the root
 //! and view addresses handed in user words, the vertex and index buffers of a draw, and the buffer
-//! views in the first [`WINDOW`] slots of each descriptor table the shaders take. vkback does not
+//! views in the first [`WINDOW`] slots of each descriptor table the shaders take, and for a pipeline
+//! that stores by address the ranges registered for the addresses its op is handed (addrstores.rs;
+//! a structure view shows the registered range that holds it, else its first block). vkback does not
 //! know a table's length (the translated interface names the table, not its ranges), so a table
 //! may end before the window or reach past it. Not seen at all: addresses the shaders compute
 //! themselves (from the memory base word, from words read out of memory, from heap indices in root
@@ -19,6 +21,7 @@
 //! Slot contents are kept from the slot writes ([`VulkanBackend::opmem_slot`], `forget`); a slot
 //! nulled other than through a write keeps its last buffer view here.
 
+use crate::addrstores::Target;
 use crate::vramcopy::{Policy, Seen};
 use crate::*;
 use ash::vk::Handle;
@@ -112,7 +115,7 @@ struct Look {
     copied: u64,
     watching: u64,
     hot: u64,
-    wet: [u64; 6],
+    wet: [u64; Policy::WHY.len()],
     unknown: u64,
     cut: bool,
 }
@@ -174,7 +177,7 @@ impl VulkanBackend {
                 Seen::Copied => l.copied += 1,
                 Seen::Watching => l.watching += 1,
                 Seen::Hot => l.hot += 1,
-                Seen::Wet(w) => l.wet[w.min(5)] += 1,
+                Seen::Wet(w) => l.wet[w.min(Policy::WHY.len() - 1)] += 1,
                 Seen::Unknown => l.unknown += 1,
             }
         }
@@ -213,7 +216,12 @@ impl VulkanBackend {
         if v.addr == 0 {
             out.push(format!("opmem   {how} {k}: null"));
         } else if v.kind == 3 {
-            out.push(format!("opmem   {how} {k} at {:#x}: its nodes are walked by address (not listed)", v.addr));
+            // The range a store by address registered that holds it, else its first block (its
+            // length is not known here).
+            match self.vc.by_address.registered(v.addr) {
+                Some((s, e)) => self.range_line(out, t, &format!("{how} {k} at {:#x}, nodes walked by address; the range stores by address registered over it:", v.addr), s, e - s),
+                None => self.range_line(out, t, &format!("{how} {k} at {:#x}, nodes walked by address; no store by address registered over it; its first block:", v.addr), v.addr, 1),
+            }
         } else if v.copy {
             t.ours += v.len;
             out.push(format!("opmem   {how} {k} {:#x}+{:#x}: off its alignment, the shader reads vkback's copy (copied from title memory before the op)", v.addr, v.len));
@@ -222,9 +230,10 @@ impl VulkanBackend {
         }
     }
 
-    /// `push_block`: the op about to be recorded, listed when its pipeline matches a prefix and
-    /// the prefix has ops left to list.
-    pub(crate) fn op_mem(&mut self, stage: Stage, trs: &[Translated]) {
+    /// `push_block` (`op_stores`): the op about to be recorded, listed when its pipeline matches a
+    /// prefix and the prefix has ops left to list. `stores`: the ranges registered for the
+    /// addresses it is handed when its pipeline stores by address (addrstores.rs), `None` when not.
+    pub(crate) fn op_mem(&mut self, stage: Stage, trs: &[Translated], stores: Option<&[Target]>) {
         let id = self.rec.cur_pipeline;
         let shaders: Vec<(String, String)> = self.pipelines.get(&id).map(|p| p.shaders.iter().map(|(st, x)| (st.clone(), self.cfg.shaders.get(*x as usize).map_or_else(|| "?".into(), |s| s.1.clone()))).collect()).unwrap_or_default();
         let picked = with(|st| {
@@ -277,6 +286,15 @@ impl VulkanBackend {
         }
         if heap_word {
             out[0].push_str("; the shaders index a whole heap: not listed");
+        }
+        match stores {
+            None => out.push("opmem   stores by address: none (no program of the pipeline stores by address: victory-gpu's flag)".into()),
+            Some([]) => out.push("opmem   stores by address: the pipeline stores by address; no address among the ones it is handed (or VRAM copies are off)".into()),
+            Some(ts) => {
+                for x in ts {
+                    self.range_line(&mut out, &mut t, &format!("stores by address: {} {:#x} registered whole ({})", x.src, x.at, x.bound.text()), x.start, x.end - x.start);
+                }
+            }
         }
         for (c, slot) in roots {
             if (c, slot) == ('s', 255) {

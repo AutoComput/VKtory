@@ -63,6 +63,9 @@ pub(crate) struct Shader {
     container: Vec<u8>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// Whether its code may store to title memory by address ([`of_by_address`]), once asked.
+    #[cfg(windows)]
+    by_address: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -99,6 +102,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                by_address: OnceLock::new(),
             })
         })
         .clone()
@@ -245,6 +250,27 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
         .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
 }
 
+/// Whether a program of `shaders` may store to title memory by address
+/// (`victory_shader::emit::stores_by_address`: the structure builder's, and any
+/// other with a global store or atomic). The decision goes to vkback with the
+/// pipeline (flag 2 of `Entry::PipelineBuilder`), which registers the title
+/// memory such an op may write as GPU-written before the op runs. A container
+/// that does not parse, or has no program, counts as storing.
+#[cfg(windows)]
+fn of_by_address(shaders: &[Arc<Shader>]) -> bool {
+    use victory_shader::{Container, FourCC};
+    shaders.iter().any(|s| {
+        *s.by_address.get_or_init(|| {
+            let Ok(c) = Container::parse(&s.container) else {
+                return true;
+            };
+            c.part(FourCC::DXIL)
+                .or(c.part(FourCC::ACCC))
+                .and_then(|part| victory_shader::native_programs(part.data).ok())
+                .is_none_or(|programs| programs.is_empty() || programs.iter().any(victory_shader::emit::stores_by_address))
+        })
+    })
+}
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
 #[cfg(windows)]
@@ -408,6 +434,8 @@ fn hand_out(
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
     let builder = of_builder(&shaders);
+    #[cfg(windows)]
+    let by_address = of_by_address(&shaders);
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -426,9 +454,8 @@ fn hand_out(
         // SAFETY: `hand_out` wrote the pipeline (or null) to `out`.
         let made = unsafe { *out } as u64;
         if made != 0 {
-            // Flags: 1 a builder stage. (Bit 2 and the root UAV slots went with vkback's
-            // bounded-stores guard, flatimpl 2026-11-29.)
-            let flags = u32::from(builder);
+            // Flags: 1 a builder stage, 2 a program that may store to title memory by address.
+            let flags = u32::from(builder) | u32::from(by_address) << 1;
             crate::record::view_table(crate::record::Entry::PipelineBuilder, &[&made as &dyn crate::record::Arg, &flags]);
         }
     }

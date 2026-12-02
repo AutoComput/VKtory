@@ -596,8 +596,8 @@ impl Live {
             self.stats.decode_errors += 1;
             return;
         };
-        if let Call::PipelineBuilder { pipeline, builder } = rec.call {
-            self.be.set_builder(pipeline, builder);
+        if let Call::PipelineBuilder { pipeline, builder, by_address } = rec.call {
+            self.be.set_builder(pipeline, builder, by_address);
             // `VKB_NO_RTBUILD=1`: the structure builder's dispatches are left out (its pipelines
             // go on the skip list), for cards where its programs cost seconds a frame.
             if builder && crate::envc!("VKB_NO_RTBUILD").is_ok() {

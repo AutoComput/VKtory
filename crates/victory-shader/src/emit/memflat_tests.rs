@@ -160,6 +160,16 @@ fn a_program_that_stores_by_address_reads_through_the_writable_views() {
 }
 
 #[test]
+fn only_a_program_with_a_store_by_address_is_told_as_storing_by_address() {
+    assert!(!super::stores_by_address(&native(&program(&node()))), "loads by address and a store through a UAV");
+    let mut body = node();
+    body.extend(store(1, 3));
+    assert!(super::stores_by_address(&native(&program(&body))));
+    // Code that does not decode may store anywhere.
+    assert!(super::stores_by_address(&native(&[0xDC70_8000])));
+}
+
+#[test]
 fn a_wide_scalar_load_shares_one_view() {
     // s_load_dwordx8 s[16:23], s[0:1], 0x0 (title memory at the root constants' address)
     let body = [
