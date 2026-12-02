@@ -617,8 +617,7 @@ impl crate::VulkanBackend {
         let card = crate::cardmem::line();
         let Some(t) = self.tm.as_ref() else { return card };
         match (self.vc.tick(t), card) {
-            (Some(l), Some(c)) => Some(format!("{l}
-vkback live: {c}")),
+            (Some(l), Some(c)) => Some(format!("{l}\nvkback live: {c}")),
             (l, c) => l.or(c),
         }
     }

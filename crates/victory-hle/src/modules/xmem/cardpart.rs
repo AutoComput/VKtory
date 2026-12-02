@@ -223,6 +223,12 @@ fn place_run(c: &mut Card, i: usize) {
             );
             Where::Card
         }
+        Err(e) if e.contains("could not be made again") => {
+            // The range is neither card memory nor the title's placeholder: mapping calls there fail (rule 32).
+            count(FALLBACKS, 1);
+            crate::loud::fail("card part: a placement failed and the title's placeholder could not be put back", || format!("pieces {names} at {at:#x}+{len:#x}: {e}"));
+            Where::Host
+        }
         Err(e) => {
             count(FALLBACKS, 1);
             tracing::warn!("card part: pieces {names} at {at:#x}+{len:#x} not placed, they stay host pages (the path without the switch): {e}");
@@ -291,17 +297,24 @@ fn map_card(c: &mut Card, base: usize, n: usize, pages: Option<&[usize]>) -> *mu
         None => vec![None; n],
     };
     count(MAPS, 1);
-    for (i, new) in slices.into_iter().enumerate() {
-        let at = base + i * PAGE;
-        if let (Some(old), Some(new)) = (c.shown.get(&at), &new)
-            && key(old) == key(new)
-        {
-            continue;
+    // Same page at the same address: nothing to do.
+    let changes: Vec<(usize, Option<Slice>)> = slices
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| (base + i * PAGE, s))
+        .filter(|(at, new)| !matches!((c.shown.get(at), new), (Some(old), Some(new)) if key(old) == key(new)))
+        .collect();
+    // Every page leaving gives its bytes back first, so a page that moves within the call is taken from
+    // its storage with them.
+    for (at, _) in &changes {
+        if let Some(old) = c.shown.remove(at) {
+            if c.by_page.get(&key(&old)) == Some(at) {
+                c.by_page.remove(&key(&old));
+            }
+            copy_out(*at, &old);
         }
-        if let Some(old) = c.shown.remove(&at) {
-            c.by_page.remove(&key(&old));
-            copy_out(at, &old);
-        }
+    }
+    for (at, new) in changes {
         if let Some(new) = new {
             copy_in(at, &new);
             if let Some(other) = c.by_page.insert(key(&new), at) {
@@ -311,6 +324,7 @@ fn map_card(c: &mut Card, base: usize, n: usize, pages: Option<&[usize]>) -> *mu
             c.shown.insert(at, new);
         }
     }
+    victory_gpu::card::store_fence();
     // What vkback took from there is stale.
     victory_gpu::title_memory_written(base, n * PAGE, false);
     base as *mut c_void
@@ -435,6 +449,7 @@ pub(super) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> Opt
                 unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (a + within) as *mut u8, n) };
                 count(DS_WRITES, 1);
                 count(DS_BYTES, n as u64);
+                victory_gpu::card::store_fence();
                 victory_gpu::title_memory_written(a + within, n, false);
             }
             None => ok &= super::write_physical(&numbers[k..=k], within, &data[done..done + n]),
@@ -451,9 +466,13 @@ pub(super) fn shown_any(pages: &[usize], offset: usize, len: usize) -> bool {
         return false;
     }
     let Some(numbers) = pages.get(offset / PAGE..(offset + len).div_ceil(PAGE)) else { return false };
-    let table = page_table();
+    // The page table before the card's lock and not with it (`map_card` takes them the other way).
+    let keys: Vec<(usize, usize)> = {
+        let table = page_table();
+        numbers.iter().filter_map(|p| table.pages.get(p).map(key)).collect()
+    };
     let c = card();
-    numbers.iter().any(|p| table.pages.get(p).is_some_and(|s| c.by_page.contains_key(&key(s))))
+    keys.iter().any(|k| c.by_page.contains_key(k))
 }
 
 /// The summary line (every 5 s, victory-hle umem.rs), once the switch is on.

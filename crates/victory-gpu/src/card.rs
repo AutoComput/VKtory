@@ -68,6 +68,16 @@ pub fn before_submit() {
     FENCES.fetch_add(1, Relaxed);
 }
 
+/// Makes the calling thread's stores before it (write-combined ones included) visible before what follows.
+#[inline]
+pub fn store_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `sfence` has no operands and no preconditions.
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
+    };
+}
+
 /// Our code at census site `site` reaches `[at, at + len)`: counted when it is card memory.
 #[inline]
 pub(crate) fn own(site: usize, at: usize, len: usize) {
