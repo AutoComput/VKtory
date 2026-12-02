@@ -725,6 +725,7 @@ impl Live {
                     }
                     self.be.submit(this, &ran);
                     let serial = self.be.submitted_serial();
+                    crate::lat::lists(serial, this, &ran);
                     for v in ran_recs {
                         for (a, val) in label_writes_of(v.iter()) {
                             self.label_writes.insert(a, (val, serial));
@@ -974,6 +975,7 @@ impl Live {
                             self.stats.lists_run += 1;
                             self.be.submit(q, &[list]);
                             let serial = self.be.submitted_serial();
+                            crate::lat::lists(serial, q, &[list]);
                             for (a, v) in label_writes_of(cut.picks().map(|(i, _)| &src[i])) {
                                 self.label_writes.insert(a, (v, serial));
                             }

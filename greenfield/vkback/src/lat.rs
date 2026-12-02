@@ -76,6 +76,19 @@ fn flush_locked(g: &mut Vec<u8>) {
     }
 }
 
+/// The title lists a submission at timeline `serial` carries (live.rs, after `submit`): `squeue serial
+/// queue`, then `slist serial list` per list, so a submission's GPU time (`gpu`/`gpuend`) is tied to its
+/// lists and their queue, and to gpuprof's per-list lines (same list ids).
+pub fn lists(serial: u64, queue: u64, lists: &[u64]) {
+    if !on() {
+        return;
+    }
+    ev("squeue", serial, queue);
+    for &l in lists {
+        ev("slist", serial, l);
+    }
+}
+
 /// A free-text event (`ns kind text...`), for the split of a slow batch.
 pub fn ev_text(kind: &str, text: &str) {
     if !on() {
