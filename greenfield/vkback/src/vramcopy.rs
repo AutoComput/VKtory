@@ -13,6 +13,13 @@
 //! written once its guard is up, and the block is copied at the first tick after that report
 //! ([`Policy::armed`]), so no CPU write between the request and the guard goes unseen.
 //!
+//! With [`owned`] (carry as well), the GPU-written blocks of [`Policy::OWNED_WHY`] get copies too,
+//! in VRAM the CPU writes (umem `shadow_own`): a write report sends only the 64-byte chunks of the
+//! block that changed (umem `shadow_carry`), so what the GPU wrote elsewhere in the block stays.
+//! The title's CPU does not see what shaders write into such a copy (through unordered views or
+//! stores by address): its host pages keep the older bytes. Copies into title memory are recorded
+//! into the host pages as well (`VulkanBackend::vc_copied`).
+//!
 //! What this rests on: GPU writes into title memory go to a resource created for them (render
 //! target, depth or unordered access), through an unordered view (in a table or a root view),
 //! through a copy this backend records, or by address from a program victory-gpu flags as storing
@@ -58,8 +65,9 @@ pub(crate) enum Seen {
 pub(crate) trait Shadows {
     /// Backing (address, bytes left) of title address `a` (`TitleMemory::backing`).
     fn backing(&self, a: u64) -> Option<(u64, u64)>;
-    /// Copies the blocks of `ranges`; how many it copied (`shadow_promote`).
-    fn promote(&self, ranges: &[(usize, u64)]) -> u64;
+    /// Copies the blocks of `ranges`; how many it copied (`shadow_promote`; `gpu`: blocks the GPU
+    /// may have written, `shadow_promote_gpu_written`).
+    fn promote(&self, ranges: &[(usize, u64)], gpu: bool) -> u64;
     /// Whether the block at title address `a` shows a copy now (`shadow_count`).
     fn shows_copy(&self, a: u64) -> bool;
     /// The copies umem holds (`Stats::shadow_blocks`).
@@ -71,8 +79,8 @@ impl Shadows for crate::tmem::TitleMemory {
         crate::tmem::TitleMemory::backing(self, a)
     }
 
-    fn promote(&self, ranges: &[(usize, u64)]) -> u64 {
-        self.m.shadow_promote(ranges)
+    fn promote(&self, ranges: &[(usize, u64)], gpu: bool) -> u64 {
+        if gpu { self.m.shadow_promote_gpu_written(ranges) } else { self.m.shadow_promote(ranges) }
     }
 
     fn shows_copy(&self, a: u64) -> bool {
@@ -112,6 +120,13 @@ pub(crate) struct Policy {
     pub(crate) by_address: crate::addrstores::AddrStores,
     /// (on, carry) in place of `VKB_VRAM_COPY` (tests).
     mode: Option<(bool, bool)>,
+    /// [`owned`]: whether umem made owned copies (`shadow_own`, asked once).
+    owned: Option<bool>,
+    /// [`owned`]: blocks the GPU writes that are candidates all the same: copied after a wait
+    /// for the GPU work before (umem `shadow_promote_gpu_written`).
+    gpu_owned: HashSet<u64>,
+    /// [`owned`]: blocks that got chunks, chunks and bytes carried since the last line.
+    pub(crate) carried: [u64; 3],
     pub(crate) copied: u64,
     pub(crate) let_go: u64,
     /// Copies made equal to written host pages, and the calls that did it (`carry`).
@@ -139,7 +154,17 @@ pub(crate) fn study() -> bool {
 /// block the CPU writes every frame and the GPU reads is then read from VRAM all the same.
 pub(crate) fn carry() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::envc!("VKB_VRAM_COPY").is_ok_and(|v| matches!(v.trim(), "2" | "5")))
+    *ON.get_or_init(|| crate::envc!("VKB_VRAM_COPY").is_ok_and(|v| matches!(v.trim(), "2" | "5" | "6")))
+}
+
+/// `VKB_VRAM_COPY=6` (ab, "owned"): [`carry`], with the copies in VRAM the CPU writes (umem
+/// `shadow_own`), and the blocks the GPU writes for [`Policy::OWNED_WHY`] get copies too. A write
+/// report sends the 64-byte chunks of the block whose bytes changed (umem `shadow_carry`), not the
+/// whole block, so GPU-written chunks beside them stay. Without such VRAM it runs as `2` (umem
+/// says so in the log).
+pub(crate) fn owned() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envc!("VKB_VRAM_COPY").is_ok_and(|v| v.trim() == "6"))
 }
 
 /// `VKB_VRAM_COPY=4` (ab): the title memory under a texture the GPU may write may get a copy.
@@ -159,6 +184,14 @@ fn blocks_of(addr: u64, len: u64) -> std::ops::Range<u64> {
 
 impl Policy {
     pub(crate) const WHY: [&'static str; WHYS] = ["unordered views", "copies", "readbacks, queries, labels", "textures in place", "buffers made for unordered access", "textures the GPU writes", "stores by address"];
+    /// Indices into `WHY`.
+    pub(crate) const UNORDERED: usize = 0;
+    pub(crate) const COPIES: usize = 1;
+    pub(crate) const UA_BUFFERS: usize = 4;
+    pub(crate) const GPU_TEXTURES: usize = 5;
+    /// [`owned`]: what the GPU writes into blocks that get copies all the same. The rest (readbacks,
+    /// queries, labels; textures in place) stays GPU-written: the CPU reads those results.
+    pub(crate) const OWNED_WHY: [usize; 5] = [Self::UNORDERED, Self::COPIES, Self::UA_BUFFERS, Self::GPU_TEXTURES, 6];
 
     fn on(&self) -> bool {
         self.mode.map_or_else(on, |m| m.0)
@@ -329,6 +362,40 @@ impl Policy {
         backing(b * PAGE).and_then(|(back, _)| self.by_backing.get(&(back / PAGE))).copied()
     }
 
+    /// Copies the blocks `take` (block, heat); `gpu`: blocks the GPU writes ([`owned`]).
+    fn promote(&mut self, m: &dyn Shadows, take: &[(u64, u8)], gpu: bool, now: Instant) {
+        let mut ranges: Vec<(usize, u64)> = Vec::new();
+        for &(b, _) in take {
+            match ranges.last_mut() {
+                Some(l) if l.0 as u64 + l.1 == b * PAGE => l.1 += PAGE,
+                _ => ranges.push(((b * PAGE) as usize, PAGE)),
+            }
+        }
+        let n = m.promote(&ranges, gpu);
+        self.copied += n;
+        // Every block got its own copy, or umem is asked which show one.
+        let all = n as usize == take.len();
+        for &(b, h) in take {
+            if all || m.shows_copy(b * PAGE) {
+                self.blocks.insert(b, St::Copied(h));
+            } else if n == 0 {
+                // Nothing fits (or these cannot be copied): they stay watched, tried again later.
+                self.full = Some(now);
+                if self.carry() {
+                    self.blocks.insert(b, St::Armed(h));
+                    self.armed.push_back(b);
+                } else {
+                    self.blocks.insert(b, St::Watching(now, h));
+                    self.due.push_back((now, b));
+                }
+            } else {
+                // Not copied while others were (not a whole block at its address, or not
+                // bindable): watched again later, twice as late each time.
+                self.cool(b, h, now);
+            }
+        }
+    }
+
     /// Watches the cooled blocks again and copies the quiet ones (or, with [`carry`], the armed
     /// ones). Sends the guard requests.
     pub(crate) fn tick(&mut self, m: &dyn Shadows) -> Option<String> {
@@ -378,37 +445,12 @@ impl Policy {
                 }
                 !wet
             });
-            if !take.is_empty() {
-                take.sort_unstable();
-                let mut ranges: Vec<(usize, u64)> = Vec::new();
-                for &(b, _) in &take {
-                    match ranges.last_mut() {
-                        Some(l) if l.0 as u64 + l.1 == b * PAGE => l.1 += PAGE,
-                        _ => ranges.push(((b * PAGE) as usize, PAGE)),
-                    }
-                }
-                let n = m.promote(&ranges);
-                self.copied += n;
-                // Every block got its own copy, or umem is asked which show one.
-                let all = n as usize == take.len();
-                for &(b, h) in &take {
-                    if all || m.shows_copy(b * PAGE) {
-                        self.blocks.insert(b, St::Copied(h));
-                    } else if n == 0 {
-                        // Nothing fits (or these cannot be copied): they stay watched, tried again later.
-                        self.full = Some(now);
-                        if self.carry() {
-                            self.blocks.insert(b, St::Armed(h));
-                            self.armed.push_back(b);
-                        } else {
-                            self.blocks.insert(b, St::Watching(now, h));
-                            self.due.push_back((now, b));
-                        }
-                    } else {
-                        // Not copied while others were (not a whole block at its address, or not
-                        // bindable): watched again later, twice as late each time.
-                        self.cool(b, h, now);
-                    }
+            take.sort_unstable();
+            // [`owned`]: the blocks the GPU writes are copied after the GPU work before them.
+            let (gpu, dry): (Vec<_>, Vec<_>) = take.into_iter().partition(|(b, _)| self.gpu_owned.contains(b));
+            for (take, gpu) in [(dry, false), (gpu, true)] {
+                if !take.is_empty() {
+                    self.promote(m, &take, gpu, now);
                 }
             }
         }
@@ -425,9 +467,14 @@ impl Policy {
                     St::Hot(_) => h += 1,
                 }
             }
-            return Some(format!("vram copies: blocks copied {c} ({} MB; umem holds {}), watched {w}, written lately {h}, GPU-written {} ({}), pages GPU-written {}; copies made {} let go {} refreshed {} in {} calls; stores by address: targets registered by buffer {}, by texture {}, by reach {}",
-                c * PAGE >> 20, m.held(), self.wet.len(), Self::WHY.iter().zip(self.wet_why).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", "), self.wet_backing.len(), self.copied, self.let_go, self.refreshed[0], self.refreshed[1],
-                self.by_address.counts[0], self.by_address.counts[1], self.by_address.counts[2]));
+            let mut line = format!("vram copies: blocks copied {c} ({} MB; umem holds {}), watched {w}, written lately {h}, GPU-written {} ({}), pages GPU-written {}; copies made {} let go {} refreshed {} in {} calls",
+                c * PAGE >> 20, m.held(), self.wet.len(), Self::WHY.iter().zip(self.wet_why).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", "), self.wet_backing.len(), self.copied, self.let_go, self.refreshed[0], self.refreshed[1]);
+            if self.owned == Some(true) {
+                let [b, k, n] = std::mem::take(&mut self.carried);
+                line += &format!("; owned: GPU-written candidates {}, carried since the last line {b} blocks, {k} chunks, {:.1} MB", self.gpu_owned.len(), n as f64 / 1e6);
+            }
+            line += &format!("; stores by address: targets registered by buffer {}, by texture {}, by reach {}", self.by_address.counts[0], self.by_address.counts[1], self.by_address.counts[2]);
+            return Some(line);
         }
         None
     }
@@ -439,15 +486,51 @@ impl crate::VulkanBackend {
         self.vc.reads(addr, len, &|a| tm.and_then(|t| t.backing(a)));
     }
 
+    /// [`owned`] and umem made owned copies (`shadow_own`, asked once title memory is there).
+    fn vc_owned(&mut self) -> bool {
+        if !owned() {
+            return false;
+        }
+        if let Some(o) = self.vc.owned {
+            return o;
+        }
+        let Some(t) = self.tm.as_ref() else { return false };
+        let o = t.m.shadow_own();
+        self.vc.owned = Some(o);
+        o
+    }
+
     /// `why`: an index into `Policy::WHY` (the line's counts).
     pub(crate) fn vc_gpu_writes(&mut self, addr: u64, len: u64, why: usize) {
-        if study() && why == 1 {
+        let own = Policy::OWNED_WHY.contains(&why) && self.vc_owned();
+        if own {
+            self.vc.gpu_owned.extend(blocks_of(addr, len));
+        }
+        if own || (study() && why == Policy::COPIES) {
             return self.vc_reads(addr, len);
         }
         let tm = self.tm.as_ref();
         let gone = self.vc.gpu_writes(addr, len, why, &|a| tm.and_then(|t| t.backing(a)));
         if let (false, Some(t)) = (gone.is_empty(), tm) {
             t.m.shadow_demote(&gone);
+        }
+    }
+
+    /// A copy of `len` bytes into title address `dst` was recorded into `cb`, from `src_offset` of
+    /// `src`: the GPU writes there ([`Policy::COPIES`]). With owned copies, the pieces of `dst`
+    /// that show one (the copy went into it through the window) get the same bytes recorded into
+    /// their host pages (umem `shadow_home`), where the title's CPU reads them. Both read the same
+    /// source and write different memory; the op's barriers follow.
+    pub(crate) fn vc_copied(&mut self, cb: ash::vk::CommandBuffer, src: ash::vk::Buffer, src_offset: u64, dst: u64, len: u64) {
+        self.vc_gpu_writes(dst, len, Policy::COPIES);
+        if !self.vc_owned() {
+            return;
+        }
+        let Some(t) = self.tm.as_ref() else { return };
+        for (buf, off, from, n) in t.m.shadow_home(dst as usize, len) {
+            let r = ash::vk::BufferCopy { src_offset: src_offset + from, dst_offset: off, size: n };
+            // SAFETY: `cb` is recording; `src` is the buffer the copy before read, `buf` a live chunk's buffer (umem keeps it until the reader's work recorded so far is done).
+            unsafe { self.vk.cmd_copy_buffer(cb, src, buf, &[r]) };
         }
     }
 
@@ -458,7 +541,7 @@ impl crate::VulkanBackend {
         let a = self.rec.root_view(stage, slot);
         if let (Some(a), 'u') = (a, kind) {
             let len = self.buffers.values().find(|&&(base, size)| base <= a && a < base + size).map_or(1, |&(base, size)| base + size - a);
-            self.vc_gpu_writes(a, len, 0);
+            self.vc_gpu_writes(a, len, Policy::UNORDERED);
         }
         a
     }
@@ -474,15 +557,23 @@ impl crate::VulkanBackend {
             self.vc.by_address.resource(addr, size, !buffer && flags & 7 != 0);
         }
         if flags & 7 != 0 && !study() && (buffer || !textures_dry()) {
-            self.vc_gpu_writes(addr, size, if buffer { 4 } else { 5 });
+            self.vc_gpu_writes(addr, size, if buffer { Policy::UA_BUFFERS } else { Policy::GPU_TEXTURES });
         } else if buffer {
             self.vc_reads(addr, size);
         }
     }
 
     pub(crate) fn vc_written(&mut self, ranges: &[(u64, u64)]) {
+        let own = self.vc_owned();
         let Some(t) = self.tm.as_ref() else { return };
         let r: Vec<(usize, u64)> = ranges.iter().map(|&(a, l)| (a as usize, l)).collect();
+        if own {
+            // Only the chunks that changed (plain copies, if any, by a GPU copy).
+            let (b, k, n) = t.m.shadow_carry(&r);
+            self.vc.carried = [self.vc.carried[0] + b, self.vc.carried[1] + k, self.vc.carried[2] + n];
+            self.vc.armed(ranges, &|a| t.backing(a));
+            return;
+        }
         if carry() {
             let n = t.m.shadow_refresh(&r);
             if n != 0 {
@@ -515,6 +606,8 @@ mod tests {
         /// What `promote` answers, and the ranges it was asked for.
         copies: u64,
         asked: RefCell<Vec<(usize, u64)>>,
+        /// The ranges asked for as GPU-written (`shadow_promote_gpu_written`).
+        asked_gpu: RefCell<Vec<(usize, u64)>>,
         shown: HashSet<u64>,
     }
 
@@ -523,7 +616,11 @@ mod tests {
             self.backing.get(&(a / PAGE)).map(|&x| (x * PAGE + a % PAGE, PAGE - a % PAGE))
         }
 
-        fn promote(&self, ranges: &[(usize, u64)]) -> u64 {
+        fn promote(&self, ranges: &[(usize, u64)], gpu: bool) -> u64 {
+            if gpu {
+                self.asked_gpu.borrow_mut().extend_from_slice(ranges);
+                return self.copies;
+            }
             self.asked.borrow_mut().extend_from_slice(ranges);
             self.copies
         }
@@ -620,6 +717,25 @@ mod tests {
         let mut p = policy(false);
         p.reads(0x10 * PAGE, PAGE, &|_| None);
         assert_eq!(p.out, vec![(0x10 * PAGE, PAGE)]);
+    }
+
+    #[test]
+    fn owned_blocks_the_gpu_writes_are_copied_after_its_work_and_readbacks_stay_gpu_written() {
+        let mut f = Fake { copies: 1, ..Fake::default() };
+        f.shown.extend([0x10, 0x11]);
+        let mut p = Policy { owned: Some(true), ..policy(true) };
+        // What `vc_gpu_writes` does with an owned reason: a candidate, known as GPU-written.
+        p.gpu_owned.extend(blocks_of(0x11 * PAGE, PAGE));
+        p.reads(0x10 * PAGE, 2 * PAGE, &|_| None);
+        p.armed(&[(0x10 * PAGE, 2 * PAGE)], &|_| None);
+        p.tick(&f);
+        assert_eq!(*f.asked.borrow(), vec![((0x10 * PAGE) as usize, PAGE)]);
+        assert_eq!(*f.asked_gpu.borrow(), vec![((0x11 * PAGE) as usize, PAGE)], "after the GPU's work");
+        assert!(matches!(p.seen(0x11), Seen::Copied));
+        // A readback into the block: its copy goes (the CPU reads the result).
+        assert!(Policy::OWNED_WHY.iter().all(|&w| w != 2 && w != 3));
+        assert_eq!(p.gpu_writes(0x11 * PAGE, 4, 2, &|_| None), vec![((0x11 * PAGE) as usize, PAGE)]);
+        assert!(matches!(p.seen(0x11), Seen::Wet(2)));
     }
 
     #[test]
