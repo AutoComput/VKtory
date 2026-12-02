@@ -173,6 +173,8 @@ fn textures_dry() -> bool {
     *ON.get_or_init(|| crate::envc!("VKB_VRAM_COPY").is_ok_and(|v| v.trim() == "4"))
 }
 
+mod census;
+
 /// Reasons a block is GPU-written (`Policy::WHY`).
 const WHYS: usize = 7;
 /// `Policy::WHY` index: an op of a program that stores by address (addrstores.rs).
@@ -511,6 +513,7 @@ impl crate::VulkanBackend {
 
     /// `why`: an index into `Policy::WHY` (the line's counts).
     pub(crate) fn vc_gpu_writes(&mut self, addr: u64, len: u64, why: usize) {
+        census::gpu_writes(addr, len, why);
         let own = Policy::OWNED_WHY.contains(&why) && [(2, Policy::COPIES), (3, Policy::UNORDERED), (4, Policy::UA_BUFFERS), (5, Policy::GPU_TEXTURES), (6, 6)].iter().all(|&(t, w)| !(why == w && owned_test() == t)) && self.vc_owned();
         if own {
             self.vc.gpu_owned.extend(blocks_of(addr, len));
@@ -573,6 +576,7 @@ impl crate::VulkanBackend {
     }
 
     pub(crate) fn vc_written(&mut self, ranges: &[(u64, u64)]) {
+        census::written(ranges);
         let own = self.vc_owned();
         let Some(t) = self.tm.as_ref() else { return };
         let r: Vec<(usize, u64)> = ranges.iter().map(|&(a, l)| (a as usize, l)).collect();
@@ -598,6 +602,7 @@ impl crate::VulkanBackend {
 
     /// A line for the log every few seconds.
     pub(crate) fn vc_tick(&mut self) -> Option<String> {
+        census::due();
         let t = self.tm.as_ref()?;
         self.vc.tick(t)
     }

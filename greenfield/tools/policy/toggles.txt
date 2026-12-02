@@ -41,6 +41,7 @@ VKB_LIVE_DIR           path
 VKB_LIVE_LOG           path
 VKB_LIVE_SHOT          debug  screenshots
 VKB_MSDEBUG            debug  mesh shader debug
+VKB_WRITE_CENSUS       debug  1 = which title memory both processors write: vkback logs the ranges registered as GPU-written (unordered views, unordered-access buffers, stores by address, copies) and the CPU write reports per 64 KiB block to vk.log, xmem each allocation as the title asked for it to err.txt; scripts/write_census.py joins them (vkback vramcopy/census.rs, victory-hle xmem/census.rs)
 VKB_OP_MEM             debug  shader hash prefixes: the title memory those ops reach, per 64 KiB block from a VRAM copy or host memory, and the VRAM-copy policy's view (vkback opmem.rs, umem shadow.rs)
 VKB_NO_PIPELINE_CACHE  debug
 VKB_NO_RTBUILD         ab     1 = the ray-tracing structure builder's pipelines go on the skip list (for cards where its programs cost seconds a frame; lit interiors need the builder, live.rs)

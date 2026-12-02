@@ -128,11 +128,12 @@ pub extern "system" fn XMemVirtualAlloc(
             // Part of a placeholder the title split: it stays one (its protection noted for the CPU census).
             if given.is_some() { super::memoutside::base_given(3, size, false); }
             super::cpuprobe::card_piece(base as usize, size, asked);
+            census::piece(base as usize, size, asked);
             return base;
         }
         protect = PAGE_NOACCESS;
     }
-    let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
+    let (asked_kind, mut kind) = (kind, kind & !(PAGES_2M | PAGES_64K_BIT));
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
@@ -221,7 +222,7 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
         super::cpuprobe::card_reserved(at as usize, size, asked);
     }
-    note_protection(asked, kind, flags, at as usize, size);
+    census::alloc(at as usize, size, asked_kind, kind, flags, asked, placeholder, given.is_some());
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 {
         super::viewspace::reserved(at as usize, size, asked);
     }
@@ -252,28 +253,6 @@ fn commit_whole() -> bool {
 fn committed_whole() -> MutexGuard<'static, BTreeMap<usize, usize>> {
     static WHOLE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
     WHOLE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// What the title asks its memory to be (the console's protection, with the
-/// bits that say how each processor reaches it: 0x200 uncached, 0x400
-/// write-combined, 0x800 and on the GPU's): said for the 1st, 2nd, 4th.. time of
-/// each, with how much so far. (For placing it: memory the CPU reaches
-/// uncached or write-combined is memory it does not read.)
-fn note_protection(protect: u32, kind: u32, flags: u64, at: usize, size: usize) {
-    type Seen = std::collections::HashMap<(u32, u32, u64), (u64, usize)>;
-    static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
-    let (n, bytes) = {
-        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        let e = seen.get_or_insert_with(Default::default).entry((protect, kind, flags)).or_default();
-        *e = (e.0 + 1, e.1 + size);
-        *e
-    };
-    if n.is_power_of_two() {
-        tracing::info!(
-            "title memory asked for as protection {protect:#x}, kind {kind:#x}, flags {flags:#x}: {n} times, {} MB, last {at:#x}+{size:#x}",
-            bytes >> 20
-        );
-    }
 }
 
 /// `MEMORY_BASIC_INFORMATION` (the console's first 0x30 bytes are the
@@ -515,6 +494,7 @@ fn virtual_alloc(size: usize, attributes: u64) -> *mut c_void {
     let at = XMemVirtualAlloc(std::ptr::null_mut(), size, kind, flags, protect);
     if !at.is_null() {
         virtual_blocks().insert(at as usize);
+        census::default(at as usize, size, attributes);
         super::memoutside::alloc_default(false, at as usize, size);
     }
     at
@@ -1524,6 +1504,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    census::mapped(base, n);
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -2026,6 +2007,9 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     ok
 }
 
+/// The title's memory as it asks for it (`VKB_WRITE_CENSUS`).
+mod census;
+
 /// The threads that do the system calls of [`change`].
 mod pool;
 
@@ -2418,6 +2402,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     }
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         if kind & MEM_RELEASE != 0 {
+            census::freed(address as usize, size);
             // A reservation umem backs from its commit at once (`XMemVirtualAlloc` with
             // MEM_COMMIT, e.g. `XMemAllocDefault`'s GPU memory types) gives its buffer object back;
             // nothing for other addresses (`free_range` looks up blocks by their start).
