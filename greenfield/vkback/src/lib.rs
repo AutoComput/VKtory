@@ -33,7 +33,7 @@ mod selfread;
 pub mod present;
 pub mod hotkey;
 pub mod texwatch;
-mod vramcopy;
+pub mod vramcopy;
 mod cardmem;
 mod addrstores;
 mod opmem;

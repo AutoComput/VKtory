@@ -382,6 +382,29 @@ impl Memory {
         (copied, blocks)
     }
 
+    /// Each 64 KiB block of title addresses in `[start, start + len)` that a window shows, in address order:
+    /// (title address, backing block (`backing_of` / 64 KiB, the same for every view of the pages), whether
+    /// it can take a copy here (a whole block of a chunk, bindable, not card memory), whether it shows one
+    /// now). One pass under the state lock; read only (vkback's `VKB_GPU_VIEW_COVER`).
+    pub fn shadow_cover(&self, start: usize, len: u64) -> Vec<(u64, u64, bool, bool)> {
+        let end = start.saturating_add(len as usize);
+        let st = self.lock_state();
+        let first = st.maps.range(..=start).next_back().map_or(start, |(&ms, _)| ms);
+        let mut out = Vec::new();
+        for (&ms, m) in st.maps.range(first..end) {
+            let stop = end.min(ms + m.len as usize);
+            let mut a = ms.max(start).next_multiple_of(BLOCK as usize);
+            while a < stop {
+                let key = (m.chunk, (m.chunk_off + (a - ms) as u64) / BLOCK * BLOCK);
+                let copied = st.shadow.blocks.get(&key).is_some_and(|e| e.at.contains(&a));
+                let back = self.backing_of(a).map_or(u64::MAX, |(b, _)| b / BLOCK);
+                out.push((a as u64, back, block_at(&st, a).is_some(), copied));
+                a += BLOCK as usize;
+            }
+        }
+        out
+    }
+
     /// The CPU wrote the blocks the title ranges `ranges` touch, through any of their addresses: the
     /// copies those blocks have are made equal to the host pages again. The call returns once they
     /// are, so GPU work submitted after it reads what the host pages held when it was made. A write

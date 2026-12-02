@@ -261,7 +261,9 @@ extern "C" fn pool_view(args: *mut c_void) -> i32 {
         }
         let want = c.a[4].checked_sub(1).and_then(kind_of);
         let r = if c.a[5] & POOL_VIEW_GPU_ONLY != 0 {
-            m.pool_view_gpu_only(Pool(c.a[0]), c.a[1], c.a[2], c.a[3] as usize, want)
+            let r = m.pool_view_gpu_only(Pool(c.a[0]), c.a[1], c.a[2], c.a[3] as usize, want);
+            if r.is_ok() { vkback::vramcopy::gpuview::shown(c.a[3], c.a[2]); }
+            r
         } else {
             m.pool_view_as(Pool(c.a[0]), c.a[1], c.a[2], c.a[3] as usize, want)
         };

@@ -176,6 +176,7 @@ fn textures_dry() -> bool {
 }
 
 mod census;
+pub mod gpuview;
 
 /// Reasons a block is GPU-written (`Policy::WHY`).
 const WHYS: usize = 7;
@@ -637,12 +638,11 @@ impl crate::VulkanBackend {
     /// A line for the log every few seconds.
     pub(crate) fn vc_tick(&mut self) -> Option<String> {
         census::due();
+        let cover = self.gpu_view_tick();
         let card = crate::cardmem::line();
         let Some(t) = self.tm.as_ref() else { return card };
-        match (self.vc.tick(t), card) {
-            (Some(l), Some(c)) => Some(format!("{l}\nvkback live: {c}")),
-            (l, c) => l.or(c),
-        }
+        let lines: Vec<String> = [self.vc.tick(t), card, cover].into_iter().flatten().collect();
+        (!lines.is_empty()).then(|| lines.join("\nvkback live: "))
     }
 }
 
