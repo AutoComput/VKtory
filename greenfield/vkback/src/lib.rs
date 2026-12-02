@@ -34,6 +34,7 @@ pub mod present;
 pub mod hotkey;
 pub mod texwatch;
 mod vramcopy;
+mod cardmem;
 mod addrstores;
 mod opmem;
 mod msdebug;

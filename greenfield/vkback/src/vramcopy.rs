@@ -496,6 +496,10 @@ impl Policy {
 
 impl crate::VulkanBackend {
     pub(crate) fn vc_reads(&mut self, addr: u64, len: u64) {
+        // Card memory is VRAM already, and the only copy of its bytes: never a candidate.
+        if let Some(parts) = crate::cardmem::outside(addr, len) {
+            return parts.into_iter().for_each(|(a, l)| self.vc_reads(a, l));
+        }
         let tm = self.tm.as_ref();
         self.vc.reads(addr, len, &|a| tm.and_then(|t| t.backing(a)));
     }
@@ -516,6 +520,10 @@ impl crate::VulkanBackend {
 
     /// `why`: an index into `Policy::WHY` (the line's counts).
     pub(crate) fn vc_gpu_writes(&mut self, addr: u64, len: u64, why: usize) {
+        // The GPU writes card memory as freely as it reads it (cardmem.rs).
+        if let Some(parts) = crate::cardmem::outside(addr, len) {
+            return parts.into_iter().for_each(|(a, l)| self.vc_gpu_writes(a, l, why));
+        }
         census::gpu_writes(addr, len, why);
         let own = Policy::OWNED_WHY.contains(&why) && [(2, Policy::COPIES), (3, Policy::UNORDERED), (4, Policy::UA_BUFFERS), (5, Policy::GPU_TEXTURES), (6, 6)].iter().all(|&(t, w)| !(why == w && owned_test() == t)) && (addr >= 1 << 32 || owned_test() == 7) && self.vc_owned();
         if own {
@@ -606,8 +614,13 @@ impl crate::VulkanBackend {
     /// A line for the log every few seconds.
     pub(crate) fn vc_tick(&mut self) -> Option<String> {
         census::due();
-        let t = self.tm.as_ref()?;
-        self.vc.tick(t)
+        let card = crate::cardmem::line();
+        let Some(t) = self.tm.as_ref() else { return card };
+        match (self.vc.tick(t), card) {
+            (Some(l), Some(c)) => Some(format!("{l}
+vkback live: {c}")),
+            (l, c) => l.or(c),
+        }
     }
 }
 

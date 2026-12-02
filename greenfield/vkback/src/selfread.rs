@@ -22,6 +22,7 @@ fn read_self_inner(addr: u64, out: &mut [u8], at: &'static Location<'static>) ->
         return out.is_empty();
     }
     let slow = UMEM.get().is_some_and(|m| !m.cpu_read_ok(addr as usize, out.len() as u64, "vkback live read_self"));
+    crate::cardmem::note(crate::cardmem::Read::ReadSelf, addr, out.len());
     if census::on() {
         census::note("read_self", at, addr, out.len(), slow);
     }
@@ -62,6 +63,7 @@ fn read_own(addr: u64, out: &mut [u8]) -> bool {
 /// small reads only: from VRAM it is slow per byte, which does not matter for 8.
 #[track_caller]
 pub fn peek_small(addr: u64, out: &mut [u8]) -> bool {
+    crate::cardmem::note(crate::cardmem::Read::PeekSmall, addr, out.len());
     if census::on() {
         census::note("peek_small", Location::caller(), addr, out.len(), false);
         return peek_small_inner(addr, out) || census::retry(addr, || peek_small_inner(addr, out)) || peek_backing(addr, out);
