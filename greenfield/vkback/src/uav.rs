@@ -13,7 +13,12 @@ impl VulkanBackend {
         const UNORDERED: u32 = 4;
         desc.flags & UNORDERED != 0
             && !own.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
-            && fmt::linear_of(f).is_some_and(|l| self.storage_ok(l))
+            && (fmt::linear_of(f).is_some_and(|l| self.storage_ok(l)) || self.shared_exponent_twinned(desc, f))
+    }
+
+    /// Whether an image of format `f` is one whose views take the float twin's format (rgbe.rs).
+    pub(crate) fn shared_exponent_twinned(&self, desc: &ResourceDesc, f: vk::Format) -> bool {
+        desc.flags & 4 != 0 && f == crate::rgbe::SHARED && !self.storage_ok(f) && self.storage_ok(crate::rgbe::TWIN)
     }
 
     fn storage_ok(&self, f: vk::Format) -> bool {
@@ -26,7 +31,7 @@ impl VulkanBackend {
     /// dropped") or an image made without storage usage (a storage descriptor of it would be invalid;
     /// `make_image` gives it STORAGE as `storage_needs_extended_usage` says).
     pub(crate) fn uav_key(&mut self, key: ViewKey, image_fmt: vk::Format, desc: &ResourceDesc) -> Option<ViewKey> {
-        let key = ViewKey { fmt: fmt::linear_of(key.fmt).unwrap_or(key.fmt), ..key };
+        let key = ViewKey { fmt: crate::rgbe::view_fmt(key.image, fmt::linear_of(key.fmt).unwrap_or(key.fmt)), ..key };
         let feats = |b: &Self, f| unsafe { b.d.instance.get_physical_device_format_properties(b.d.phys, f) }.optimal_tiling_features;
         if !feats(self, key.fmt).contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
             let f = key.fmt;

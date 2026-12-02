@@ -14,12 +14,12 @@ impl VulkanBackend {
             (true, false) => vk::ImageAspectFlags::DEPTH,
             _ => vk::ImageAspectFlags::COLOR,
         };
-        let mut ci = vk::ImageViewCreateInfo::default().image(key.image).view_type(key.ty).format(key.fmt).components(viewdesc::mapping(key.comps)).subresource_range(
+        let mut ci = vk::ImageViewCreateInfo::default().image(key.image).view_type(key.ty).format(crate::rgbe::view_fmt(key.image, key.fmt)).components(viewdesc::mapping(key.comps)).subresource_range(
             vk::ImageSubresourceRange::default().aspect_mask(aspect).base_mip_level(key.mip).level_count(key.mips).base_array_layer(key.layer).layer_count(key.layers),
         );
         // A view in a format the image's usage does not all apply to (an R9G9B9E5 view of an
         // R32_UINT storage texture, `alias_at`): sampled only.
-        let feats = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, key.fmt) }.optimal_tiling_features;
+        let feats = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, crate::rgbe::view_fmt(key.image, key.fmt)) }.optimal_tiling_features;
         let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::SAMPLED);
         if !depth && !feats.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
             ci = ci.push_next(&mut usage);
@@ -37,6 +37,7 @@ impl VulkanBackend {
     /// Takes the views made of `image` out of the view cache (to retire them with it), and its in-place
     /// layout record (a later image may get the same handle).
     pub(crate) fn take_views(&mut self, image: vk::Image) -> Vec<vk::ImageView> {
+        crate::rgbe::gone(image);
         self.tex_in_place.layouts.remove(&image);
         self.views_of.remove(&image).unwrap_or_default().iter().filter_map(|k| self.views.remove(k)).collect()
     }

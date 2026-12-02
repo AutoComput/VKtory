@@ -123,6 +123,7 @@ impl VulkanBackend {
         unsafe {
             let t0 = crate::tick::Tick::now();
             let image = self.d.dev.create_image(&ci, None).map_err(|e| format!("create_image {desc:?}: {e}"))?;
+            if fmt == crate::rgbe::SHARED { crate::rgbe::made(image, self.shared_exponent_twinned(desc, fmt)); }
             self.pf("img:   of which vkCreateImage", t0);
             let tq = crate::tick::Tick::now();
             let req = self.d.dev.get_image_memory_requirements(image);

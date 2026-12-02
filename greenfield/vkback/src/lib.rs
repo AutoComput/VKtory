@@ -43,6 +43,7 @@ pub mod pipejob;
 pub mod layout;
 pub mod pipestate;
 mod census;
+mod rgbe;
 mod uav;
 mod texback;
 pub mod arena;
@@ -2251,7 +2252,7 @@ impl VulkanBackend {
         let ci = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(ty)
-            .format(fmt)
+            .format(rgbe::view_fmt(image, fmt))
             .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).base_mip_level(mip).level_count(1).base_array_layer(layer).layer_count(layers))
             .push_next(&mut usage);
         let v = unsafe { self.d.dev.create_image_view(&ci, None) }.map_err(|e| e.to_string())?;
