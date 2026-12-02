@@ -97,6 +97,8 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
             unsafe { crate::hooks::disarm_pool_asserts(loaded.base(), &prepared.original_hash) };
         tracing::info!(applied, "title pool-assert hooks ({})", crate::hooks::POOL_NO_ASSERT_ENV);
     }
+    // SAFETY: just mapped, and no title code has run.
+    unsafe { crate::rt_budget::start(loaded.base(), &prepared.original_hash) };
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),

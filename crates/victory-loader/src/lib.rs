@@ -31,6 +31,8 @@ mod hooks;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;
+#[cfg(windows)]
+mod rt_budget;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]
