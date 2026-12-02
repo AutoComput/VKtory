@@ -614,12 +614,26 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Pipeline>(this)
 }
 
+/// `GetInformationX(type, options, blob out)` (0x58): the console driver's facts about the
+/// pipeline's own compiled shader (such as its scratch size). The shaders here are translated for
+/// the host and have no such facts, so it fails with E_NOTIMPL and the out blob null, which the
+/// caller sees as "no information" instead of reading whatever its variable held. AMD's upscaler
+/// asks on the Series S profile.
+extern "system" fn information_x(_: This, _kind: u32, _options: u64, out: *mut *mut std::ffi::c_void) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the caller's out pointer.
+        unsafe { out.write(std::ptr::null_mut()) };
+    }
+    object::E_NOTIMPL
+}
+
 /// IUnknown 3, object 4, device child 1, pipeline 3.
 static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
     f[0] = query as *const ();
     f[2] = release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
+    f[11] = information_x as *const (); // 0x58
     Table(f)
 };
 const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::PIPELINE);
@@ -687,6 +701,15 @@ mod tests {
             &pipeline(q).shaders[1]
         ));
         assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
+    }
+
+    #[test]
+    fn information_x_fails_with_a_null_blob() {
+        let mut blob = 0x1234usize as *mut std::ffi::c_void;
+        assert_eq!(FUNCTIONS.0[11], information_x as *const ());
+        assert_eq!(information_x(std::ptr::null(), 0, 0, &mut blob), object::E_NOTIMPL);
+        assert!(blob.is_null());
+        assert_eq!(information_x(std::ptr::null(), 1, 0, std::ptr::null_mut()), object::E_NOTIMPL);
     }
 
     /// The stream layout the title builds (title+0x86f090): root
