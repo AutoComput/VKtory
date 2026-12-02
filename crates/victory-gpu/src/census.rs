@@ -87,6 +87,32 @@ pub(crate) fn kernel(at: usize, len: usize) {
     }
 }
 
+/// The guards changed the protection of a page the census holds without access: (made read-only, given write
+/// access).
+static GUARD_OVER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The guards (watch.rs) just changed `[at, at + len)` to read-only (`write` false) or read-write, and the call
+/// says it had protection `old` before. Whether that was the census's no-access sample of a page there: then the
+/// page is the guards' with the new protection (the census sees the change and lets the page go, cpuprobe card.rs),
+/// not memory to put back as it was. Putting the census's no-access back would leave the guards holding a block
+/// they no longer handle: the census later gives the page the protection it saw when it took it (read-only), and a
+/// write there then faults into no one.
+pub fn guard_over_sample(at: usize, old: u32, write: bool) -> bool {
+    /// `PAGE_NOACCESS`.
+    const NO_ACCESS: u32 = 0x01;
+    let end = RANGE[1].load(Relaxed);
+    if old != NO_ACCESS || end == 0 || at < RANGE[0].load(Relaxed) || at >= end {
+        return false;
+    }
+    GUARD_OVER[usize::from(write)].fetch_add(1, Relaxed);
+    true
+}
+
+/// The guards' changes over the census's samples so far: (made read-only, given write access).
+pub fn guard_over() -> (u64, u64) {
+    (GUARD_OVER[0].load(Relaxed), GUARD_OVER[1].load(Relaxed))
+}
+
 /// Per site and piece: (calls, bytes) so far.
 pub fn counts() -> [[(u64, u64); PIECES]; SITES.len()] {
     std::array::from_fn(|s| std::array::from_fn(|p| (COUNTS[s][p][0].load(Relaxed), COUNTS[s][p][1].load(Relaxed))))

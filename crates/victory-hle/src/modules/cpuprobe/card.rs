@@ -26,6 +26,12 @@
 //! The kernel fails (instead of faulting) on a page without access: before a kernel write in the range (ReadFile,
 //! DirectStorage) the sampled pages there get their access back and the range is left out of sampling for
 //! [`KERNEL_QUIET`]. A view mapped or unmapped there drops its pages from the window (`view_changed`).
+//!
+//! The write guards (victory-gpu watch.rs) change a page the census holds without access as if it had the
+//! protection the census took it from: they make it read-only or give it write access and keep it
+//! (victory-gpu census.rs `guard_over_sample`); the census sees the page's protection changed and lets it go
+//! (`put_back` keeps a change that comes between the census's look and its own call). A block the guards gave
+//! write access never goes back to read-only through the census, so a write there never faults into no one.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex, MutexGuard, Once, OnceLock};
@@ -259,10 +265,23 @@ fn release(at: usize, len: usize) {
 /// A sampled page back to its protection, if it is still without access (another may have changed it since).
 fn restore(at: usize, e: &Armed) {
     if e.open == 0 && !e.left_open && protection(at) == Some(PAGE_NOACCESS) {
-        let mut was = 0;
-        // SAFETY: a page of the title's view the census took access from.
-        unsafe { VirtualProtect(at as *const _, PAGE, e.old, &mut was) };
+        put_back(at, e.old);
     }
+}
+
+/// Gives a page the census holds without access protection `prot`; false if it had access again already. A guard
+/// that changed it since the look before (victory-gpu census.rs `guard_over_sample`) keeps its protection: it goes
+/// back. Called under the state lock, so a fault on the page in between waits for the page's final protection.
+fn put_back(at: usize, prot: u32) -> bool {
+    let mut was = 0;
+    // SAFETY: a page of the title's view the census took access from.
+    if unsafe { VirtualProtect(at as *const _, PAGE, prot, &mut was) } == 0 || was == PAGE_NOACCESS {
+        return true;
+    }
+    let mut ours = 0;
+    // SAFETY: as above, back to the guard's protection.
+    unsafe { VirtualProtect(at as *const _, PAGE, was, &mut ours) };
+    false
 }
 
 /// The page protection at `at` now, if committed.
@@ -349,15 +368,12 @@ unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
         return if word <= 1 && super::allowed(at, word == 1) { CONTINUE_EXECUTION } else { CONTINUE_SEARCH };
     }
     if e.open == 0 {
-        if protection(page) != Some(PAGE_NOACCESS) {
+        if protection(page) != Some(PAGE_NOACCESS) || !put_back(page, e.old) {
             // Someone else changed the page's protection since it was armed: it is theirs now.
             s.armed.remove(&index);
             drop(s);
             return if word <= 1 && super::allowed(at, word == 1) { CONTINUE_EXECUTION } else { CONTINUE_SEARCH };
         }
-        let mut was = 0;
-        // SAFETY: a page of the title's view the census took access from.
-        unsafe { VirtualProtect(page as *const _, PAGE, e.old, &mut was) };
     } else if !super::allowed(at, word == 1) {
         return CONTINUE_SEARCH;
     }
@@ -556,9 +572,7 @@ fn arm(start: usize, first: usize, end: usize, cursor: &mut usize, piece: usize)
         }
         if old == PAGE_NOACCESS || old & 0xff == 0 {
             // Without access already (someone else's): left as it is.
-            let mut was = 0;
-            // SAFETY: as above, back to what it was.
-            unsafe { VirtualProtect(at as *const _, PAGE, old, &mut was) };
+            put_back(at, old);
             continue;
         }
         s.armed.insert(index, Armed { old, ..Default::default() });
@@ -699,8 +713,10 @@ fn report(when: &str) {
         .collect::<Vec<_>>()
         .join("; ");
     let hle = HLE_READS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|e| format!("{}: {} calls {} B", e.0, e.1, e.2)).collect::<Vec<_>>();
+    let (guard_ro, guard_rw) = victory_gpu::census::guard_over();
     tracing::info!(
-        "umem CPU census ours (no fault through the title's view): {site_line}; HLE checked reads: {}; vkback reads: vk.log \"vkback cpu census\" lines in {start:#x}..{end:#x}",
+        "umem CPU census ours (no fault through the title's view): {site_line}; HLE checked reads: {}; vkback reads: vk.log \"vkback cpu census\" lines in {start:#x}..{end:#x}; \
+         sampled pages the write guards took over (left the window early): made read-only {guard_ro}, given write access {guard_rw}",
         if hle.is_empty() { "none".to_owned() } else { hle.join(", ") }
     );
 }
@@ -708,7 +724,7 @@ fn report(when: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
     #[test]
     fn faults_are_classified_by_kind_and_module() {
@@ -816,6 +832,21 @@ mod tests {
         assert_eq!(protection(base), Some(PAGE_READWRITE));
         assert!(state().armed.is_empty());
         disarm(base, 0, 0, Instant::now());
+        // A read-only (guarded) page sampled, then given write access by the guards (watch.rs `unguard`): it stays
+        // writable, a write goes through, and the window's end leaves it so.
+        KERNEL_RECENT.lock().unwrap().clear();
+        let mut was = 0;
+        // SAFETY: the test's page.
+        unsafe { VirtualProtect(base as *const _, PAGE, PAGE_READONLY, &mut was) };
+        assert_eq!(arm(base, 0, 1, &mut cursor, 0), 1);
+        // SAFETY: as above, as the guards do.
+        unsafe { VirtualProtect(base as *const _, PAGE, PAGE_READWRITE, &mut was) };
+        assert_eq!(was, PAGE_NOACCESS);
+        assert!(victory_gpu::census::guard_over_sample(base, was, true));
+        // SAFETY: the test's page, writable again.
+        unsafe { p0.write_volatile(7) };
+        disarm(base, 0, 1, Instant::now());
+        assert_eq!(protection(base), Some(PAGE_READWRITE));
         RANGE[1].store(0, Relaxed);
         victory_gpu::census::set_range(0, 0, &[], before_kernel);
         // SAFETY: the test's mapping.

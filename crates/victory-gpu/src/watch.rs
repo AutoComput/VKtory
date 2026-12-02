@@ -1523,7 +1523,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
         tally(5, 1);
         tally(8, started.elapsed().as_nanos() as u64);
     }
-    if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+    if done && (matches!(old, PAGE_READWRITE | PAGE_READONLY) || crate::census::guard_over_sample(block * BLOCK, old, false)) {
         g.protected.insert(block);
         return true;
     }
@@ -1546,7 +1546,7 @@ fn set_read_only(from: usize, to: usize) -> bool {
     let started = std::time::Instant::now();
     // SAFETY: title view memory; only its protection changes.
     let mut done = unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, PAGE_READONLY, &mut old) != 0 };
-    if done && !matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+    if done && !matches!(old, PAGE_READWRITE | PAGE_READONLY) && !crate::census::guard_over_sample(from * BLOCK, old, false) {
         // What is there is not for us to guard (code, or memory the
         // title protects itself): as it was.
         // SAFETY: as above.
@@ -1784,7 +1784,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
         // SAFETY: a block we made read-only (a GPU-only one was never protected: nothing to give back).
         unsafe {
             if !gpu_only_blocks(block, block + 1) && VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
-                && !matches!(old, PAGE_READONLY | PAGE_READWRITE)
+                && !matches!(old, PAGE_READONLY | PAGE_READWRITE) && !crate::census::guard_over_sample(block * BLOCK, old, true)
             {
                 // Not what we left there: the address is other memory's
                 // (code's, say), which keeps its protection.
