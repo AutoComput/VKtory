@@ -146,11 +146,12 @@ impl VulkanBackend {
         made == descjob::Located::Yes
     }
 
-    /// Offset alignment of a storage buffer view, of a uniform one too for a CBV (binding 6 and its
-    /// raw twin; with `layout::cbv_ssbo` both are storage buffers). RADV: 4. NVIDIA: 16 and 64.
-    pub(crate) fn view_align(&self, cbv: bool) -> u64 {
+    /// Offset alignment of a storage or uniform buffer view. Every view takes the uniform alignment
+    /// too unless `layout::cbv_ssbo` makes constants storage buffers: on NVIDIA (16 and 64) glass
+    /// surfaces shimmer in false colours with views of other kinds placed on 16. RADV: 4.
+    pub(crate) fn view_align(&self, _cbv: bool) -> u64 {
         let l = &self.d.limits;
-        let constants = if cbv && !crate::layout::cbv_ssbo() { l.min_uniform_buffer_offset_alignment } else { 4 };
+        let constants = if !crate::layout::cbv_ssbo() { l.min_uniform_buffer_offset_alignment } else { 4 };
         l.min_storage_buffer_offset_alignment.max(constants).max(4)
     }
 
