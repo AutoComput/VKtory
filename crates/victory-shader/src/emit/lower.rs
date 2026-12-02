@@ -84,6 +84,9 @@ pub(crate) struct Lowered {
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
+    /// The largest title view index a raw twin clamped to (`None`: none seen).
+    #[cfg(test)]
+    pub twin_limit: Option<u32>,
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
@@ -904,13 +907,21 @@ pub fn host_settings() -> [u32; 4] {
 }
 
 /// The host vkback runs translated shaders on: waves of up to `lanes` lanes, RDNA's float behaviour if
-/// `rdna`, raw twins of the views 2^21 slots above the title's, the null view slot below them. One definition
-/// for vkback's translate-dir and the PE side's translation (victory-gpu): both are told vkback's device.
+/// `rdna`, raw twins of the views 2^21 slots above the title's, the null view slot at the title's last slot
+/// ([`VKBACK_HEAP_SLOTS`]). One definition for vkback's translate-dir and the PE side's translation
+/// (victory-gpu): both are told vkback's device.
 pub fn set_vkback_host(lanes: u32, rdna: bool) {
     set_host_max_wave(lanes);
     set_host_rdna(rdna);
-    super::shader::set_raw_views(VKBACK_RAW_VIEWS);
-    super::shader::set_view_heap_limit(VKBACK_RAW_VIEWS - 1);
+    let (raw, heap) = vkback_view_settings();
+    super::shader::set_raw_views(raw);
+    super::shader::set_view_heap_limit(heap);
+}
+
+/// What [`set_vkback_host`] applies to the views: (where the raw twins start, the view heap's null
+/// slot). A test asserts these without writing the process's settings.
+fn vkback_view_settings() -> (u32, u32) {
+    (VKBACK_RAW_VIEWS, VKBACK_HEAP_SLOTS)
 }
 
 /// [`set_vkback_host`]'s arguments where no device is asked (offline tools): RADV on RDNA.
@@ -918,6 +929,14 @@ pub const VKBACK_HOST: (u32, bool) = (64, true);
 
 /// Where vkback's raw twins of the views start ([`set_vkback_host`]; vkback `RAW_TWIN`).
 pub const VKBACK_RAW_VIEWS: u32 = 1 << 21;
+
+/// vkback's view slots (vkback `layout::HEAP_SLOTS`, checked equal by its
+/// `slot_tables_match_the_translator`): the title's 1,245,184.
+///
+/// Slot `VKBACK_HEAP_SLOTS` is the null slot every typed binding keeps past the title's slots
+/// ([`set_vkback_host`] clamps view indices to it, as vkback's `desc_counts` gives each such
+/// binding one extra slot). The title never writes it: its own view indices are below it.
+pub const VKBACK_HEAP_SLOTS: u32 = 1_245_184;
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -2073,6 +2092,8 @@ impl<'a> Lower<'a> {
             root_uavs,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
+            #[cfg(test)]
+            twin_limit: self.s.twin_limit,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
@@ -7074,6 +7095,14 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The largest title view index [`Lower::raw_twin`] lets through to a twin: the view heap's
+    /// null slot when the host has one (`super::shader::set_view_heap_limit`), so the twin index
+    /// `raw_views | limit` is the twin null slot and never past binding 4/5's last slot; without
+    /// one, the last slot below the twins as before (the host keeps no null slot).
+    fn twin_index_limit(first: u32, heap_limit: u32) -> u32 {
+        if heap_limit == 0 { first - 1 } else { heap_limit.min(first - 1) }
+    }
+
     /// The heap index to read descriptor `src` at, `index` being the title's:
     /// for a buffer read as raw bytes, through a table or picked from the
     /// heap itself, the host's raw twin of that slot
@@ -7113,7 +7142,12 @@ impl<'a> Lower<'a> {
             return (index, false);
         }
         let c = self.cur;
-        let (last, first) = (self.s.m.i32(first - 1), self.s.m.i32(first));
+        let limit = Self::twin_index_limit(first, super::shader::view_heap_limit());
+        #[cfg(test)]
+        {
+            self.s.twin_limit = Some(limit);
+        }
+        let (last, first) = (self.s.m.i32(limit), self.s.m.i32(first));
         let i32t = self.s.t.i32;
         // (As `dx.op.binary` UMin, see `heap_handle`.)
         let index = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
@@ -12735,6 +12769,16 @@ mod tests {
     use crate::{io, ir, resource, spill, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// The host vkback runs translated shaders on clamps view indices to vkback's reserve null
+    /// slot (`VKBACK_HEAP_SLOTS`), not to the raw twins' start: a garbage index reads that typed
+    /// binding's null instead of the next binding or past the descriptor buffer.
+    #[test]
+    fn the_vkback_host_clamps_views_to_the_titles_slots() {
+        let (raw, heap) = super::vkback_view_settings();
+        assert_eq!(heap, super::VKBACK_HEAP_SLOTS);
+        assert_eq!(raw, super::VKBACK_RAW_VIEWS);
+    }
 
     #[test]
     fn packed_pixel_inputs_find_their_second_row() {

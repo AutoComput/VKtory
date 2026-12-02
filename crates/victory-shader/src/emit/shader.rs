@@ -180,8 +180,18 @@ pub fn set_view_heap_limit(null_slot: u32) {
     VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's view heap limit, for its thread alone ([`set_view_heap_limit`] is the process's).
+    pub(crate) static VIEW_LIMIT_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
+    #[cfg(test)]
+    if let Some(null_slot) = VIEW_LIMIT_HERE.get() {
+        return null_slot;
+    }
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -247,6 +257,9 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// The largest title view index a raw twin clamps to (`Lower::raw_twin`), for tests.
+    #[cfg(test)]
+    pub twin_limit: Option<u32>,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The host's thread group where it is not `threads` (two console lanes a thread, `Lower::pairs`).
@@ -308,6 +321,8 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            #[cfg(test)]
+            twin_limit: None,
             threads: None,
             host_threads: None,
             wave_size: None,

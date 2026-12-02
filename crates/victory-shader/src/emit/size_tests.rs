@@ -306,21 +306,7 @@ fn a_buffer_loaded_past_the_cache_is_coherent() {
 /// title's slots reads the last twin, not a slot of something else.
 #[test]
 fn a_picked_buffer_is_read_at_its_raw_twin() {
-    let program = |at: u32| {
-        let words = [
-            0xBE86_0301, // s_mov_b32 s6, s1
-            0xBE87_0380, // s_mov_b32 s7, 0
-            0xBE8C_03FF, // s_mov_b32 s12, at
-            at,
-            0xF408_0203, // s_load_dwordx4 s[8:11], s[6:7], s12
-            0x1800_0000,
-            0xE030_0004, // buffer_load_dword v5, off, s[8:11], 0 offset:4
-            0x8002_0500,
-            0x7E0A_0505, // v_readfirstlane_b32 s5, v5
-            0xBE84_0380, // s_mov_b32 s4, 0
-        ];
-        [TABLE, &words, STORE].concat()
-    };
+    let program = super::twin_tests::picked_raw_program;
     let (title, twin, last, texel) = ([1u32, 2, 3, 4], [5u32, 6, 7, 8], [9u32, 10, 11, 12], [[0.0; 4]; 1]);
     let raw = |data| View::Buffer { data, stride: Stride::Raw };
     // (The store goes through the table's third entry: its twin, too.)

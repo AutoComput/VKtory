@@ -193,5 +193,15 @@ mod tests {
         check_bind([0, 0x2000]);
         assert_eq!(COUNTS[0].load(Relaxed), before + 1);
         assert!(take_notes().iter().any(|n| n.0 == KINDS[0]));
+        // The reserve slot past the title's views (`HEAP_SLOTS`) is a real slot of every binding (one
+        // a garbage view index clamps to and the null fill leaves null); the slot after it is not, for
+        // the typed bindings.
+        let counts = crate::layout::desc_counts(crate::layout::HEAP_SLOTS);
+        for b in 0..7 {
+            assert!(check_slot(b, crate::layout::HEAP_SLOTS, counts[b as usize]), "binding {b}");
+        }
+        for b in [0u32, 1, 2, 3, 6] {
+            assert!(!check_slot(b, crate::layout::HEAP_SLOTS + 1, counts[b as usize]), "binding {b}");
+        }
     }
 }

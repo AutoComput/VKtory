@@ -451,7 +451,7 @@ fn main() -> Result<(), String> {
         println!(
             "today's seven typed bindings (heap_slots {heap_slots}): set 0 layout {} MiB, per-stage descriptors {}",
             base_size >> 20,
-            4 * heap_slots + 2 * (heap_slots + RAW_TWIN) + heap_slots
+            vkback::layout::desc_counts(heap_slots).iter().sum::<u32>()
         );
 
         let lists: [(&str, &[vk::DescriptorType]); 3] = [

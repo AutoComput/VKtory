@@ -4219,6 +4219,7 @@ mod t255_tests {
         assert_eq!(super::VIEW_ADDRESSES, u64::from(VIEW_ADDRESSES));
         assert_eq!(super::SLOT_STRIDES_BYTES, u64::from(SLOT_STRIDES_BYTES));
         assert_eq!(super::RAW_TWIN, victory_shader::emit::VKBACK_RAW_VIEWS);
+        assert_eq!(super::layout::HEAP_SLOTS, victory_shader::emit::VKBACK_HEAP_SLOTS);
     }
 }
 

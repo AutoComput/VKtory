@@ -115,6 +115,8 @@ pub mod validator;
 mod probe_tests;
 #[cfg(all(test, windows))]
 mod size_tests;
+#[cfg(test)]
+mod twin_tests;
 #[cfg(all(test, windows))]
 mod valu_tests;
 #[cfg(all(test, windows))]
@@ -129,7 +131,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_vkback_host, VKBACK_HOST, VKBACK_RAW_VIEWS};
+pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_vkback_host, VKBACK_HEAP_SLOTS, VKBACK_HOST, VKBACK_RAW_VIEWS};
 pub use rect::rect_list_gs;
 pub use shader::{
     FLAT_PAST, FLAT_PAST_ENTRIES, FLAT_PAST_TABLE, FLAT_SLICE_BITS, FLAT_VIEW_BYTES, FLAT_VIEWS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT,
