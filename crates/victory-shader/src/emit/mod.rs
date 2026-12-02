@@ -97,13 +97,12 @@ mod lds_bounds_tests;
 #[cfg(test)]
 mod lds_init_tests;
 #[cfg(test)]
-mod loopwave_tests;
-#[cfg(test)]
 mod memflat_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
-mod own_bits;
+#[cfg(test)]
+mod pair_tests;
 #[cfg(all(test, windows))]
 mod permlane_tests;
 mod rect;
@@ -464,9 +463,10 @@ pub struct HostShader {
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
     /// Why lane branches the console's wave runs for every lane (a scalar written in them that a
     /// join mixes, a lane write or read by number: [`lower::scalar_splits`]) stayed per lane:
-    /// lanes that skipped such a region read their old scalars and lose its lane writes. `None`:
-    /// no such branch, or all taken wave-wide.
-    pub kept_per_lane: Option<&'static str>,
+    /// lanes that skipped such a region read their old scalars and lose its lane writes. Also a
+    /// program the pair form refuses ([`lower::without_pairs`]): its cross-lane code sees 32-lane
+    /// waves. `None`: no such branch, or all taken wave-wide.
+    pub kept_per_lane: Option<String>,
 }
 
 impl HostShader {
@@ -595,25 +595,6 @@ pub fn emit_with_retries(
     }
 }
 
-thread_local! {
-    /// [`with_wave_wide`]'s choice, for this thread's translations.
-    static WAVE_WIDE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Runs `f` (a translation) with the wave-wide form of a wave64 compute
-/// program on a host of 32-lane waves allowed, as `VICTORY_WAVE_WIDE=1`
-/// allows it for all, for one program chosen by its hash
-/// (`victory-gpu`'s `VICTORY_WAVE_WIDE_ONLY`). The form is still tried only
-/// after the exact ones. (After commit a416e392 of pull request #823 by
-/// Felix2180: the water's transmission volumetrics, particle visibility and
-/// the reflection pass's tiling come out of it with 32-lane waves.)
-pub fn with_wave_wide<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = WAVE_WIDE_HERE.replace(on);
-    let out = f();
-    WAVE_WIDE_HERE.set(before);
-    out
-}
-
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -631,8 +612,7 @@ pub fn emit(
     // takes them ([`widen`] seeded with them). Where they cannot be, the per-lane form below
     // stays, which gives the lanes that skipped the region their old value: said on stderr
     // (rule 32), not hidden. Port of trustno1 6e16352fa (simbaui4life, avatarmanz#405); its
-    // `VICTORY_SCALAR_SPLITS` off-switch and `VICTORY_WAVE_WIDE=1` gate are left out (rule 2:
-    // `widen` itself refuses where a console wave runs as two host waves in a bigger group).
+    // `VICTORY_SCALAR_SPLITS` off-switch and `VICTORY_WAVE_WIDE=1` gate are left out (rule 2).
     // Where they cannot be, the translation says so in [`HostShader::kept_per_lane`], which the
     // renderer counts when it makes the pipeline (rule 32: loud at run time, not only here).
     let mut kept_per_lane = None;
@@ -640,40 +620,56 @@ pub fn emit(
         let splits = lower::scalar_splits(p, st).unwrap_or_default();
         if !splits.is_empty() {
             let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
-            let halves = native.wave64 && lower::host_max_wave() == 32;
             // (with the loops its lanes outside EXEC run taken wave-wide too: [`lower::lane_loops`]; no form
             // without them: it reads a stale lane behind those loops, and no store program needs it)
             match widen(c, native, p, &splits, why, true) {
-                Ok((shader, wave)) if !(halves && wave == Some(64)) => {
+                Ok((shader, _)) => {
                     if why {
                         eprintln!("SCALAR-SPLITS {} branches taken wave-wide", splits.len());
                     }
                     return Ok(shader);
                 }
-                other => {
-                    let reason = match &other {
-                        Ok(_) => "it needs 64-lane host waves",
-                        Err(ShaderError::Unsupported { what, .. }) => *what,
-                        Err(_) => "the wave-wide form failed",
-                    };
-                    kept_per_lane = Some(reason);
+                Err(e) => {
+                    kept_per_lane = Some(match &e {
+                        ShaderError::Unsupported { what, .. } => *what,
+                        _ => "the wave-wide form failed",
+                    });
                     eprintln!(
-                        "victory-shader: SCALAR-SPLITS not taken wave-wide ({} branches, blocks {splits:?}): {}; \
+                        "victory-shader: SCALAR-SPLITS not taken wave-wide ({} branches, blocks {splits:?}): {e}; \
                          the per-lane form gives lanes that skipped them their old scalars and loses lane writes",
                         splits.len(),
-                        match &other {
-                            Ok((_, w)) => format!("needs wave {w:?}"),
-                            Err(e) => e.to_string(),
-                        }
                     );
                 }
             }
         }
     }
-    emit_forms(c, native, p, st, io, res).map(|mut shader| {
-        shader.kept_per_lane = kept_per_lane;
+    // A program the pair form refuses: as a 64-lane host keeps it per lane, in 32-lane waves.
+    let forms = match emit_forms(c, native, p, st, io, res) {
+        Err(e @ ShaderError::Unsupported { what, .. }) if pair_host(native) => {
+            match lower::without_pairs(|| emit_forms(c, native, p, st, io, res)) {
+                Ok(mut shader) => {
+                    shader.kept_per_lane = Some(format!("in 32-lane waves, two console lanes a thread refused ({what})"));
+                    Ok(shader)
+                }
+                Err(_) => Err(e),
+            }
+        }
+        other => other,
+    };
+    forms.map(|mut shader| {
+        shader.kept_per_lane = match (kept_per_lane, shader.kept_per_lane) {
+            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+            (a, b) => a.map(str::to_owned).or(b),
+        };
         shader
     })
+}
+
+/// Whether `native` would run two console lanes a thread on this host ([`lower::pairs`]).
+fn pair_host(native: &NativeProgram) -> bool {
+    native.wave64
+        && lower::host_max_wave() == 32
+        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 32)
 }
 
 /// [`emit`] past the wave-wide try: the per-lane form, and the other forms a refusal of it
@@ -687,159 +683,6 @@ fn emit_forms(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let original = emit_program(c, native, p, st, io, res);
-    // A console wave64 compute program on a host of 32-lane waves that
-    // still needs 64 lanes, or whose cross-lane code sits where not every
-    // lane runs: once more with its early-outs left out
-    // ([`ir::without_early_outs`]), which is what usually keeps the whole
-    // body from being a block every lane runs.
-    let stuck = match &original {
-        Ok((_, wave)) => *wave == Some(64),
-        Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
-        Err(_) => false,
-    };
-    // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
-    // on its own)
-    let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
-    if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
-        let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
-        let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
-            if why {
-                match r {
-                    Ok((_, wave)) => eprintln!("WAVE64-RETRY {what}: wave {wave:?}"),
-                    Err(e) => eprintln!("WAVE64-RETRY {what}: {e}"),
-                }
-            }
-        };
-        let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
-        // Each host wave as a wave of its own (`lower::with_local_waves`),
-        // for programs still stopped where not every lane runs.
-        let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
-        // Where the wave operations are the allocation idiom
-        // ([`lower::wave_local`]) that is exact. Other programs are taken
-        // the same way last of all, each half-wave giving its own results
-        // (approximate: a tile-wide result becomes two half-tile ones);
-        // `VICTORY_WAVE_LOCAL=idiom` refuses those instead.
-        let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
-        let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
-            Ok(()) => true,
-            Err((offset, what)) => {
-                if why {
-                    eprintln!("WAVE64-RETRY local waves: not the allocation idiom at {offset:#x}: {what}");
-                }
-                false
-            }
-        };
-        // The program in two other forms: without its early-outs, and
-        // without any branch that only skips code no lane is left for.
-        let form = |p: Option<ir::Program>| {
-            p.and_then(|p| {
-                let st = structure::structure(&p).ok()?;
-                let io = io::raise(&p, native).ok()?;
-                let res = resource::track(&p, &native.layout, native.stage, Some(&st)).ok()?;
-                Some((p, st, io, res))
-            })
-        };
-        let forms = [
-            ("without early-outs", form(ir::without_early_outs(p))),
-            ("without skips", form(ir::without_skips(p, false))),
-        ];
-        for (name, f) in &forms {
-            if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, native, p, st, io, res);
-                report(name, &again);
-                if done(&again) {
-                    return again.map(|(shader, _)| shader);
-                }
-            }
-        }
-        // Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host
-        // waves: this form puts group barriers inside branches and loops, and runs 121-124
-        // lost the card in a submission of two programs that had just moved to it
-        // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
-        // has no barrier, stays on.
-        let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1") || WAVE_WIDE_HERE.get();
-        // exact first: each host wave on its own where that is exact (the idiom, every
-        // form; no barriers), then the other exact forms; then approximate
-        for exact in [true, false] {
-            if !exact {
-                // Before anything approximate, the exact forms that cost group barriers.
-                // Every skip left out that the code after it cannot see
-                // ([`ir::without_skips`], `deep`): most of the body is then code every
-                // lane runs, where the two host waves can exchange.
-                // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
-                let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-                let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
-                if let Some((p, st, io, res)) = &deep {
-                    let again = emit_program(c, native, p, st, io, res);
-                    report("without skips, scalars followed", &again);
-                    if done(&again) {
-                        return again.map(|(shader, _)| shader);
-                    }
-                }
-                // Still stopped where not every lane runs: the per-lane branches around
-                // those places taken as the console takes them, by the whole wave at once
-                // ([`widen`]), at two group barriers per such branch.
-                if wide_on {
-                    let bases = [
-                        deep.as_ref().map(|f| &f.0),
-                        forms[1].1.as_ref().map(|f| &f.0),
-                        forms[0].1.as_ref().map(|f| &f.0),
-                        Some(p),
-                    ];
-                    if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, &[], why, false);
-                        report("wave-wide branches", &again);
-                        if done(&again) {
-                            return again.map(|(shader, _)| shader);
-                        }
-                    }
-                }
-                if strict {
-                    break;
-                }
-            }
-            if !local_on || exact_only {
-                continue;
-            }
-            for (name, f) in &forms {
-                if let Some((p, st, io, res)) = f
-                    && idiom(p, st) == exact
-                {
-                    let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
-                    report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
-                    if done(&local) {
-                        return local.map(|(shader, _)| shader);
-                    }
-                }
-            }
-            if idiom(p, st) == exact {
-                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
-                report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
-                if done(&local) {
-                    return local.map(|(shader, _)| shader);
-                }
-            }
-        }
-        if local_on && !exact_only {
-            // Last: every mask and lane read per host wave.
-            if !strict {
-                for (name, f) in &forms {
-                    if let Some((p, st, io, res)) = f {
-                        let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
-                        report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
-                        if done(&local) {
-                            return local.map(|(shader, _)| shader);
-                        }
-                    }
-                }
-                let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
-                report("local waves (APPROXIMATE, any mask)", &local);
-                if done(&local) {
-                    return local.map(|(shader, _)| shader);
-                }
-            }
-        }
-    }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
     // lowering has named the skipped blocks).
@@ -874,13 +717,10 @@ fn emit_forms(
     emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
 }
 
-/// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
-/// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
-/// lowering names the blocks where the two host waves must meet and could not
-/// (`lower::take_needs`), the branches whose regions hold them are widened, and so on until
-/// it translates or a branch cannot be widened. Only where a thread group is one console
-/// wave: with several, the waves of a group would decide differently and a barrier inside
-/// such a branch would wait for threads that never come.
+/// `p` with the per-lane branches around its cross-lane code taken wave-wide
+/// ([`structure::structure_wide`]): the lowering names the blocks that need the wave there
+/// and did not have it (`lower::take_needs`), the branches whose regions hold them are
+/// widened, and so on until it translates or a branch cannot be widened.
 /// `seed`: branches taken wave-wide from the start; each round also takes the branches
 /// around scalars a lane branch writes ([`lower::scalar_splits`]) that its structure still
 /// has per lane (trustno1 6e16352fa).
@@ -892,22 +732,6 @@ fn widen(
     why: bool,
     loops: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
-    const NOT: ShaderError = ShaderError::Unsupported {
-        offset: 0,
-        what: "wave-wide branches in a thread group of several console waves",
-    };
-    match native.io {
-        // (a program whose waves are the host's meets no one: no barrier, any group)
-        crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
-        crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
-        crate::native::StageIo::Cs(cs) => {
-            if why {
-                eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);
-            }
-            return Err(NOT);
-        }
-        _ => return Err(NOT),
-    }
     let mut wide: std::collections::HashSet<usize> = seed.iter().copied().collect();
     loop {
         let st = structure::structure_wide(p, &wide)?;
@@ -928,8 +752,7 @@ fn widen(
         lower::take_needs();
         let r = emit_program(c, native, p, &st, &io, &res);
         let needs = lower::take_needs();
-        // (or translated for 64-lane waves still: shared memory read and written where not
-        // every lane runs, whose blocks the lowering names too)
+        // (or translated for 64-lane waves with blocks named all the same)
         let stuck = matches!(&r, Err(ShaderError::Unsupported { what, .. })
                 if lower::needs_every_lane(what) || *what == lower::LANE_MASK && !needs.is_empty())
             || matches!(&r, Ok((_, Some(64)))) && !needs.is_empty();
@@ -955,20 +778,8 @@ fn widen(
 }
 
 /// The translated program, and the wave size it requires of the host
-/// ([`emit_program_plain`]). A console wave64 compute program on a host of 32-lane waves that
-/// comes out depending on the host's waves is translated once more with the per-lane branches
-/// that close or leave its loops taken by each host wave together
-/// ([`structure::structure_wide_host`]), and that translation is the one given if it needs no
-/// wider waves (trustno1 64d4931b; upstream's `VICTORY_LOOPS_WAVE` switch left out, rule 2).
-///
-/// Why: the lowering turns the console's wave loops into loops each lane leaves on its own,
-/// and takes the code behind a loop as code the whole wave runs together. On a host whose
-/// lanes that left a loop early run on as a wave of their own (NVIDIA), a ballot, a
-/// first-lane read or an exchange between the halves of a console wave behind the loop saw
-/// a part of the wave. Upstream saw it in water_shading
-/// CS_TransmissionVolumetrics_GenerateTiles (here 1aa247ed...): tiles with local lights
-/// never counted themselves in; dark rectangles on the water beside lit objects. Only for
-/// set_host_max_wave(32); vkback's translate-dir sets 64.
+/// ([`emit_program_plain`]). Where a thread holds two console lanes ([`lower::LANE_BRANCHES`]):
+/// with every lane branch taken wave-wide ([`all_wide`]).
 fn emit_program(
     c: &Container,
     native: &NativeProgram,
@@ -977,43 +788,37 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
-    let first = emit_program_plain(c, native, p, st, io, res);
-    let Ok((_, Some(wave))) = &first else {
-        return first;
-    };
-    let loops_wave = native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32;
-    if !loops_wave || !st.host_wide.is_empty() {
-        return first;
+    match emit_program_plain(c, native, p, st, io, res) {
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::LANE_BRANCHES => all_wide(c, native, p, st, io),
+        other => other,
     }
-    let loops = lower::loop_branches(p, st);
-    if loops.is_empty() {
-        return first;
-    }
-    let needs = lower::take_needs();
-    let again = structure::structure_wide_host(p, &st.wide, &loops).and_then(|st| {
-        let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
-        emit_program_plain(c, native, p, &st, io, &res)
-    });
-    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
-    match again {
-        Ok((shader, Some(w))) if w <= *wave => {
-            if why {
-                eprintln!("WAVE-LOOPS {} loop branches taken by each host wave together", loops.len());
-            }
-            lower::take_needs();
-            Ok((shader, Some(w)))
+}
+
+/// `p` with every lane branch taken wave-wide ([`wide_structure`]).
+fn all_wide(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let st = wide_structure(p, st)?;
+    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    emit_program_plain(c, native, p, &st, io, &res)
+}
+
+/// `p`'s structure `st` with every lane branch taken wave-wide ([`structure::structure_wide`]),
+/// so that every lane runs every block: taking some can leave others per lane, so until none
+/// is (or one cannot be).
+fn wide_structure(p: &ir::Program, st: &structure::Structured) -> Result<structure::Structured, ShaderError> {
+    let mut wide = st.wide.clone();
+    loop {
+        let st = structure::structure_wide(p, &wide)?;
+        let more: Vec<usize> = lower::lane_branches(&st).into_iter().filter(|b| !wide.contains(b)).collect();
+        if more.is_empty() {
+            return Ok(st);
         }
-        other => {
-            if why {
-                let what = match &other {
-                    Ok((_, w)) => format!("wave {w:?}"),
-                    Err(e) => e.to_string(),
-                };
-                eprintln!("WAVE-LOOPS not taken ({} loop branches): {what}", loops.len());
-            }
-            lower::set_needs(needs);
-            first
-        }
+        wide.extend(more);
     }
 }
 

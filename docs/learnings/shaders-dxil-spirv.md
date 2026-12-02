@@ -185,10 +185,23 @@ for 16-bit floats only. The console's waves are 64 lanes unless a program declar
   for none.
 - Over the store's 19,108 containers the default host's DXIL is byte for byte what it was before
   `Host` (translate-dir before and after, 38,217 files).
-- For 32 lanes none fails. 127 of 2,734 compute programs keep lane branches per lane where the
-  64-lane host has 21: 88 "wave-wide branches in a thread group of several console waves" and 19
-  "it needs 64-lane host waves" more. 16 of them are used at the world's start (rule-32 error
-  "pipeline with a program whose lane branches stayed per lane"); their output is inexact.
+- A console wave64 compute program of more than 32 threads a group that needs the console's lanes
+  runs two console lanes a host thread (`lower::pairs`): thread t holds lanes t and t+32, so a
+  32-lane subgroup is one console wave; every lane branch is taken wave-wide with EXEC as data;
+  cross-lane operations run once a half and combine; the host group has half the threads. LDS and
+  `s_barrier` are as on a 64-lane host, with no barrier or shared memory added.
+- A program needs the console's lanes there also when it reads its wave with nothing else
+  cross-lane (`pairs::sees_its_wave`): a `v_readfirstlane` of a value not proven the same in every
+  lane, or LDS accesses one of which may meet another with no `s_barrier` between. Of the store's
+  1,065 wave64 compute programs of more than 32 threads, 556 did not take the pair form before; 143
+  of them read a first lane not proven uniform, 67 have unfenced LDS in a group of more than one
+  console wave, and the 184 that do one or both run as pairs now.
+- For 32 lanes 21 of 2,734 compute programs keep lane branches per lane, the same 21 as on the
+  64-lane host (before the pair form 127 for 32 lanes); none fails. Two of the 21 are ones whose all-wide form
+  resource tracking refuses ("a per-lane descriptor written where some lanes may keep the old one",
+  "a descriptor neither loaded nor built"): they translate as on a 64-lane host, one console lane a
+  thread, in 32-lane waves, and say so in `kept_per_lane`. All 2,734 compile in the driver
+  (`vk-xlcost`) with 32-lane subgroups.
 - dxil-probe was told RADV's float controls and subgroup range whatever the device: programs with
   doubles asked for DenormPreserve 64, which this driver lacks
   (`VUID-RuntimeSpirv-shaderDenormPreserveFloat64-06298` in a validation run, gone with

@@ -15,8 +15,7 @@
 //! The host dispatches whole groups ([`super::super::shader::USER_DISPATCH_THREADS_X`]
 //! gives the count along x, 0 for whole groups; the metadata's `dword` is the
 //! group's width); here the threads past it leave at once where nothing makes
-//! them wait, else stay for the group's barriers and the halves' exchange and
-//! do nothing that shows. (Fork #646 counts every axis; this host counts x
+//! them wait, else stay for the group's barriers and do nothing that shows. (Fork #646 counts every axis; this host counts x
 //! only, as the structure builder's dispatches are one-dimensional.)
 
 use super::super::shader::USER_DISPATCH_THREADS_X;
@@ -37,8 +36,8 @@ impl<'a> Lower<'a> {
 
     /// For a compute program with a spilled user-data table: whether this
     /// thread lies within the `DispatchX` thread count along x
-    /// (`USER_DISPATCH_THREADS_X`, 0: no count). Without a group barrier, a halves' exchange or a loop back to
-    /// the first block, the threads past it return from the entry block, so
+    /// (`USER_DISPATCH_THREADS_X`, 0: no count). Without a group barrier, two console lanes a
+    /// thread (`pairs`) or a loop back to the first block, the threads past it return from the entry block, so
     /// EXEC, ballots and wave reductions see the console's lanes with no
     /// guard on each instruction; else they stay and [`Self::partial_active`]
     /// leaves them out of memory accesses, ballots and reductions.
@@ -77,12 +76,9 @@ impl<'a> Lower<'a> {
         let barrier = self.x.p.blocks.iter().enumerate().any(|(b, blk)| {
             !self.no_barrier.contains(&b) && blk.insts.iter().any(|i| i.name() == "s_barrier")
         });
-        // (Not where the translation adds group barriers of its own: two host
-        // waves per console wave, `halves` or `split_lds`. Fork #646 checks the
-        // exchange and `s_barrier` only.)
-        let leave = self.exchange.is_none()
-            && self.halves.is_none()
-            && !self.split_lds
+        // (Not with `pairs`, whose thread holds a lane past the count and one within.
+        // Fork #646 checks `s_barrier` only.)
+        let leave = self.pairs.is_none()
             && !barrier
             && self.x.p.blocks[order[0]].preds.is_empty();
         if leave {
@@ -94,7 +90,11 @@ impl<'a> Lower<'a> {
             self.block[order[0]] = Some(body);
             self.cur = body;
         } else {
-            self.partial_active = Some(active);
+            // (with `pairs`, past a group that does not fill its last console wave as well)
+            self.partial_active = Some(match self.partial_active {
+                Some(a) => self.s.m.bin(e, Bin::And, a, active),
+                None => active,
+            });
         }
     }
 }

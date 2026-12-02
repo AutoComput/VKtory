@@ -155,12 +155,12 @@ fn loops_without_a_stale_read_behind_them_or_without_lanes_outside_exec_stay_per
         .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
         .expect("the skip");
     let st_wide = structure::structure_wide(&p, &HashSet::from([skip])).unwrap();
-    assert!(!lower::loop_branches(&p, &st_wide).is_empty(), "a loop the wave could take together");
+    assert!(!lower::lane_branches(&st_wide).is_empty(), "a loop branch per lane");
     assert!(lower::lane_loops(&p, &st_wide).is_empty(), "no vector code behind the loop");
     // no lane outside EXEC: all 32 lanes loop (no skip, no saveexec)
     let native = native_all_lanes();
     let (p, st) = parts(&native);
-    assert!(!lower::loop_branches(&p, &st).is_empty(), "a loop the wave could take together");
+    assert!(!lower::lane_branches(&st).is_empty(), "a loop branch per lane");
     assert!(lower::lane_loops(&p, &st).is_empty(), "no EXEC-guarded body");
 }
 

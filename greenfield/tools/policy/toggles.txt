@@ -138,7 +138,6 @@ VICTORY_BVH_FENCES                       gpu
 VICTORY_DISPLAY_MODE                     gpu
 VICTORY_F16_NEAREST                      gpu
 VICTORY_FAST_CORES                       gpu
-VICTORY_FIRSTLANE_OWN                    gpu
 VICTORY_FIRST_HALF                       gpu
 VICTORY_GUARDS_UNLOCKED_PROTECT          gpu
 VICTORY_GUARD_ASK                        gpu
@@ -176,9 +175,6 @@ VICTORY_VIEW_INLINE                      gpu
 VICTORY_VIEW_THREADS                     gpu
 VICTORY_VKBACK_DEDUPE                    gpu
 VICTORY_VKBACK_FENCE_LOG                 gpu
-VICTORY_WAVE_DEEP_SKIPS                  gpu
-VICTORY_WAVE_LOCAL                       gpu
-VICTORY_WAVE_OWN_BITS                    gpu
 VICTORY_WAVE_WIDE                        gpu
 
 # --- crates/victory-hle (walked since the policy test's ROOTS includes it)

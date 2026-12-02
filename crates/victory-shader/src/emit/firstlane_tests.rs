@@ -1,7 +1,7 @@
 //! First-lane reads (`v_readfirstlane_b32`) of a console wave64 program on a host of 32-lane
-//! waves, whose value is the same in every lane: a shared-memory read at a uniform address
-//! counts as such ([`super::lower`] `lane_uniform`), and inside a `DispatchX` program the first
-//! lane is the first within the thread count. Ported from fxceless 1170216f and 1320dfd7.
+//! waves, two console lanes a thread (`lower::pairs`): the first lane in EXEC of the console
+//! wave, whatever the value, and inside a `DispatchX` program the first within the thread
+//! count. Cases from fxceless 1170216f and 1320dfd7.
 
 use super::lower::{self, Lowered, Parts, lower};
 use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
@@ -73,7 +73,7 @@ fn lower_wave64_on_32(words: &[u32], threads: u32) -> Result<Lowered, crate::Sha
         code,
     };
     let p = ir::build(&native.code, true, 256).unwrap();
-    let st = structure::structure(&p).unwrap();
+    let st = wide(&p);
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
     let io = io::raise(&p, &native).unwrap();
     let prev = lower::TEST_HOST_WAVE.replace(Some(32));
@@ -92,28 +92,20 @@ fn lower_wave64_on_32(words: &[u32], threads: u32) -> Result<Lowered, crate::Sha
     out
 }
 
-#[test]
-fn the_builders_prefix_sum_lowers_exactly_on_32_lane_waves() {
-    // The running sum `s17 + lds[s18 * 4]` is the same in every lane (a scalar plus a
-    // shared-memory read at a scalar address, after the barrier), so each host half's
-    // first lane holds the console's first lane's value: no exchange, which would need
-    // every lane of the group (the loop runs only in waves past the first).
-    for threads in [256, 512] {
-        if let Err(e) = lower_wave64_on_32(&prefix_sum_words(8), threads) {
-            panic!("{threads} threads: the builder's prefix sum must lower on 32-lane waves, got: {e}");
-        }
-    }
+/// `p`'s structure with every lane branch wave-wide, as two console lanes a thread take it.
+fn wide(p: &ir::Program) -> structure::Structured {
+    super::wide_structure(p, &structure::structure(p).unwrap()).unwrap()
 }
 
 #[test]
-fn a_first_lane_read_of_a_per_lane_shared_memory_read_is_still_refused() {
-    // The same loop with the read at the lane's own address: the first lane's value may
-    // be in the other host half, and not every lane runs the loop.
-    let err = lower_wave64_on_32(&prefix_sum_words(0), 256)
-        .err()
-        .expect("a per-lane shared-memory read must not count as the same in every lane")
-        .to_string();
-    assert!(err.contains("a first-lane read where not every lane runs"), "got: {err}");
+fn the_builders_prefix_sum_lowers_on_32_lane_waves() {
+    // The running sum `s17 + lds[s18 * 4]`, read at a uniform address (v8) or the lane's
+    // own (v0): either way the first lane in EXEC of slot 0's lanes, else slot 1's.
+    for (addr, threads) in [(8, 256), (8, 512), (0, 256)] {
+        let out = lower_wave64_on_32(&prefix_sum_words(addr), threads)
+            .unwrap_or_else(|e| panic!("v{addr}, {threads} threads: must lower on 32-lane waves, got: {e}"));
+        assert_eq!(out.wave_size, Some(32));
+    }
 }
 
 #[test]
@@ -143,18 +135,18 @@ fn a_first_lane_read_of_a_uniform_shared_memory_read_lowers_on_wave32() {
             S_ENDPGM,
         ]
     };
-    if let Err(e) = lower_wave64_on_32(&make(1), 128) {
-        panic!("a uniform ds_read_b32 plus a scalar must count as the same in every lane, got: {e}");
+    for addr in [1, 0] {
+        if let Err(e) = lower_wave64_on_32(&make(addr), 128) {
+            panic!("v{addr}: a first-lane read in a lane branch must lower, got: {e}");
+        }
     }
-    let err = lower_wave64_on_32(&make(0), 128).err().expect("per-lane ds_read_b32 must be refused").to_string();
-    assert!(err.contains("a first-lane read where not every lane runs"), "got: {err}");
 }
 
 #[test]
 fn the_builders_prefix_sum_lowers_and_validates_as_a_spilled_dispatch_x_program() {
     // As the builder has it: a spilled user-data table (s[0:1], user data 16), so a
-    // `DispatchX` may count threads and the threads past the count stay for the barrier and
-    // the halves' exchange (`partial_active`). They skip the loop's shared-memory read, so
+    // `DispatchX` may count threads and the threads past the count stay, each holding two
+    // console lanes (`partial_active`). They skip the loop's shared-memory read, so
     // the running sum's first-lane read must take the first lane within the count.
     let words = prefix_sum_words(8);
     let native = NativeProgram {
@@ -178,7 +170,7 @@ fn the_builders_prefix_sum_lowers_and_validates_as_a_spilled_dispatch_x_program(
     };
     assert!(crate::spill::is_spilled(&native));
     let p = crate::spill::build(&native).expect("spill::build");
-    let st = structure::structure(&p).expect("structure");
+    let st = wide(&p);
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, &native).expect("io::raise");
     let prev = lower::TEST_HOST_WAVE.replace(Some(32));

@@ -1,7 +1,7 @@
-//! A console wave64 compute program on a host of 32-lane waves: a wave reduction inside a
-//! per-lane branch, with that branch taken wave-wide ([`crate::structure::structure_wide`])
-//! so that the two host waves can exchange their halves inside it. Lowered, validated by
-//! `dxil.dll` when present, and run on the host GPU when it takes waves of 32.
+//! Console wave64 compute programs on hosts of 32- and 64-lane waves, and console wave32 ones
+//! whose lane branches decide scalars. Lowered, validated by `dxil.dll` when present, and run
+//! on the host GPU when it takes the wave size. On 32-lane waves a group of more than 32
+//! threads holds two console lanes a thread (`lower::pairs`, [`super::pair_tests`]).
 
 use std::collections::HashSet;
 
@@ -93,7 +93,8 @@ fn native_of(body: &[u32], wave64: bool, threads: u32) -> NativeProgram {
     }
 }
 
-/// `program()` for a host of 32-lane waves, with the branches closing `wide` taken wave-wide.
+/// `native` for a host of 32-lane waves, with the branches closing `wide` taken wave-wide (and,
+/// as `emit` does, every lane branch where a thread holds two console lanes).
 fn lowered(native: &NativeProgram, p: &ir::Program, wide: &HashSet<usize>) -> Result<HostShader, ShaderError> {
     lowered_on(native, p, wide, 32)
 }
@@ -115,23 +116,30 @@ fn lowered_counted(
     host_wave: u32,
     counted: bool,
 ) -> Result<HostShader, ShaderError> {
-    let st = structure::structure_wide(p, wide).expect("structure");
-    let res = resource::track(p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let mut st = structure::structure_wide(p, wide).expect("structure");
     let io = io::raise(p, native).expect("io::raise");
-    let was = lower::TEST_HOST_WAVE.replace(Some(host_wave));
-    let lowered = lower::lower_counted(&lower::Parts {
-        native,
-        p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-    }, counted);
-    lower::TEST_HOST_WAVE.set(was);
-    let lowered = lowered?;
+    let (lowered, res) = loop {
+        let res = resource::track(p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let was = lower::TEST_HOST_WAVE.replace(Some(host_wave));
+        let lowered = lower::lower_counted(&lower::Parts {
+            native,
+            p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        }, counted);
+        lower::TEST_HOST_WAVE.set(was);
+        match lowered {
+            Err(ShaderError::Unsupported { what, .. }) if what == lower::LANE_BRANCHES => {
+                st = super::wide_structure(p, &st).expect("wide_structure");
+            }
+            other => break (other?, res),
+        }
+    };
     Ok(HostShader {
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -512,6 +520,8 @@ fn a_16_bit_sum_rounds_to_nearest_when_asked_to() {
     }
 }
 
+/// On 32-lane waves the console wave's 64 lanes are two a thread: every lane branch is taken
+/// wave-wide, so both slots run the OR, and EXEC stays a guard on what it does there.
 #[test]
 fn a_wave_or_inside_a_lane_branch_needs_the_branch_wave_wide() {
     for (skip, name) in [(0xBF88_0000, "s_cbranch_execz"), (0xBF84_0000, "s_cbranch_scc0")] {
@@ -525,23 +535,15 @@ fn a_wave_or_inside(skip: u32, name: &str) {
     let branch = (0..p.blocks.len())
         .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == name))
         .expect("the branch");
-    // per lane, the two host waves cannot meet inside the branch
-    lower::take_needs();
-    let per_lane = lowered(&native, &p, &HashSet::new());
-    assert!(
-        matches!(&per_lane, Err(ShaderError::Unsupported { what, .. }) if *what == "a wave reduction where not every lane runs"),
-        "{:?}",
-        per_lane.err()
-    );
-    // ... and the lowering names the block, around which that branch is the one to widen
-    let needs = lower::take_needs();
+    // the one lane branch, which two console lanes a thread cannot take per lane
     let st = structure::structure(&p).expect("structure");
-    assert_eq!(lower::branches_around(&st, &needs), Some(vec![branch]));
+    assert_eq!(lower::lane_branches(&st), [branch]);
     // (taken, past the body, when every lane's bit is clear)
     assert_eq!(st.wave_any[branch], Some(false));
     // wave-wide, every lane runs the reduction (EXEC stays a guard on what it does there)
     let wide = HashSet::from([branch]);
     let st = structure::structure_wide(&p, &wide).expect("structure");
+    assert!(lower::lane_branches(&st).is_empty());
     let inside = match p.blocks[branch].exit {
         ir::Exit::Branch { not_taken, .. } => not_taken,
         _ => unreachable!(),
@@ -552,8 +554,7 @@ fn a_wave_or_inside(skip: u32, name: &str) {
         let mut copy = shader.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
     }
-    // On a GPU that takes waves of 32 (two host waves for the console's one): the OR is of
-    // both halves, whichever half's lanes take the branch.
+    // On a GPU that takes waves of 32: the OR is of both slots, whichever lanes take the branch.
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else {
         eprintln!("no SM 6.6 hardware device; not run");
@@ -588,7 +589,7 @@ fn a_wave_or_inside(skip: u32, name: &str) {
             .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
         assert_eq!(out[0][0], expected, "{name}: {below} threads in the branch");
     }
-    eprintln!("ran on the hardware device ({name}): the OR of both halves in every case");
+    eprintln!("ran on the hardware device ({name}): the OR of both slots in every case");
 }
 
 /// Runs `shader` on the hardware device with the root constants `s0`, `s1` and gives dword 0
@@ -959,8 +960,8 @@ fn the_lanes_past_a_count_of_threads_do_not_run() {
 /// (`USER_DISPATCH_THREADS_X`). It stores `(bit count of EXEC on entry, wave OR of
 /// 1 << (lane >> 1))` at `uav[lane * 2..]` from every lane. The threads at or past the count
 /// must store nothing and count in neither; 0 is no count (all 64). On a host of 64-lane
-/// waves they leave at entry; on one of 32 (both halves exchange) they stay, left out of the
-/// ballot, the reduction and the store, and no barrier hangs with an empty upper half.
+/// waves they leave at entry; on one of 32 (two console lanes a thread) they stay, left out of
+/// the ballot, the reduction and the store.
 #[test]
 fn threads_past_a_dispatch_x_count_do_nothing() {
     let mut words = vec![
@@ -1093,11 +1094,10 @@ fn threads_past_a_dispatch_x_count_do_nothing() {
 
 /// A wave64 program of 128 threads (two console waves) that leaves early when no lane of its
 /// wave is below s0, as the console's compiler does when the end of the program is too far for
-/// a branch: `s_cbranch_execnz` over a far jump to the end. `extra` are words that go into the
-/// far jump's block before it, and `work_at_end` puts an instruction between the jump's target
-/// and the end of the program. Then the gate: every thread stores 1, or 2 when some lane of its
-/// console wave that is still running has the thread number s1 (the lanes that fail a test).
-fn far_early_out(extra: &[u32], work_at_end: bool) -> NativeProgram {
+/// a branch: `s_cbranch_execnz` over a far jump to the end. Then the gate: every thread stores
+/// 1, or 2 when some lane of its console wave that is still running has the thread number s1
+/// (the lanes that fail a test).
+fn far_early_out() -> NativeProgram {
     let gate = [
         0x7D84_0001, // v_cmp_eq_u32 vcc, s1, v0
         0xBE90_106A, // s_bcnt1_i32_b64 s16, vcc
@@ -1118,14 +1118,10 @@ fn far_early_out(extra: &[u32], work_at_end: bool) -> NativeProgram {
     let mut words = vec![
         0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
         0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
-        0xBF89_0000 | (extra.len() + jump.len()) as u32, // s_cbranch_execnz over the jump
+        0xBF89_0000 | jump.len() as u32, // s_cbranch_execnz over the jump
     ];
-    words.extend_from_slice(extra);
     words.extend_from_slice(&jump);
     words.extend_from_slice(&gate);
-    if work_at_end {
-        words.push(0x7E06_0281); // v_mov_b32 v3, 1
-    }
     native_of(&words, true, 128)
 }
 
@@ -1147,99 +1143,27 @@ fn gate_expected(below: u32, failing: u32) -> Vec<u32> {
         .collect()
 }
 
+/// Two console waves of 64 in a group, on 32-lane waves: the early-out and the gate's ballot are
+/// each console wave's (one host wave, two console lanes a thread), and every thread stores once.
 #[test]
-fn a_far_early_out_is_left_out_and_the_gate_counts_the_lanes_of_both_halves() {
-    let native = far_early_out(&[], false);
+fn a_far_early_out_and_the_gate_count_the_lanes_of_their_console_wave() {
+    let native = far_early_out();
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     assert_eq!(branches_named(&p, "s_cbranch_execnz"), 1);
-    lower::take_needs();
-    let kept = lowered(&native, &p, &HashSet::new());
-    assert!(
-        matches!(&kept, Err(ShaderError::Unsupported { what, .. }) if what.ends_with("where not every lane runs")),
-        "{:?}",
-        kept.err()
-    );
-    for (name, form) in [("early-outs", ir::without_early_outs(&p)), ("skips", ir::without_skips(&p, false))] {
-        let form = form.unwrap_or_else(|| panic!("without {name}: the far early-out stays"));
-        assert_eq!(branches_named(&form, "s_cbranch_execnz"), 0, "without {name}");
-    }
-    let form = ir::without_early_outs(&p).expect("left out");
-    let shader = lowered(&native, &form, &HashSet::new()).expect("lower");
+    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
     }
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    // (threads below s0 are in bounds; the one thread s1 fails the test) A failing thread of the
-    // upper half gives 2 to the lower half's threads as well, and a failing thread out of
-    // bounds counts for nothing
+    // (threads below s0 are in bounds; the one thread s1 fails the test) A failing thread of
+    // lanes 32-63 gives 2 to lanes 0-31 as well, and a failing thread out of bounds counts for
+    // nothing
     for (below, failing) in [(128u32, 40u32), (128, 100), (128, 63), (40, 50), (40, 10), (33, 32), (1, 0), (0, 5)] {
         let Some(got) = whole_uav(&shader, [below, failing], 128) else { return };
         assert_eq!(got, gate_expected(below, failing), "{below} threads in bounds, thread {failing} fails");
     }
-    eprintln!("ran on the hardware device: the gate's count over both halves of each console wave");
-}
-
-#[test]
-fn a_far_jump_that_does_work_is_not_an_early_out() {
-    // work in the jump's block, and work between the jump's target and the end
-    for (name, native) in [
-        ("work in the jump", far_early_out(&[0xBE94_0385], false)), // s_mov_b32 s20, 5
-        ("work at the target", far_early_out(&[], true)),
-    ] {
-        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-        assert_eq!(branches_named(&p, "s_cbranch_execnz"), 1, "{name}");
-        assert!(ir::without_early_outs(&p).is_none(), "{name}");
-        assert!(ir::without_skips(&p, false).is_none(), "{name}");
-        assert!(ir::without_skips(&p, true).is_none(), "{name}");
-    }
-}
-
-/// `if (t < s0) { park s[20:21]; if (s1 == 0) {..} else {..}; take it back }` and a read of
-/// s[20:21] after the join, as the console's compiler leaves a parked scalar across an inner
-/// branch. `then` is the inner branch's first arm; the second one leaves the parked scalar alone.
-fn parked_across_an_inner_branch(then: u32) -> ir::Program {
-    let body = [
-        0xBE96_0414, // s_mov_b64 s[22:23], s[20:21]
-        0xBF06_8001, // s_cmp_eq_u32 s1, 0
-        0xBF85_0002, // s_cbranch_scc1 to the second arm
-        then,
-        0xBF82_0001, // s_branch to the join
-        0xBE98_0382, // s_mov_b32 s24, 2
-        0xBE94_0416, // s_mov_b64 s[20:21], s[22:23]
-    ];
-    let mut words = vec![
-        0xBE94_0406, // s_mov_b64 s[20:21], s[6:7]
-        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
-        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
-        0xBF88_0000 | body.len() as u32, // s_cbranch_execz past the body
-    ];
-    words.extend_from_slice(&body);
-    words.extend_from_slice(&[
-        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
-        0x7E02_0214, // v_mov_b32 v1, s20
-    ]);
-    let native = native(&words);
-    ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build")
-}
-
-#[test]
-fn a_skip_whose_parked_scalars_pass_an_inner_branch_unchanged_is_left_out() {
-    let p = parked_across_an_inner_branch(0xBE96_0314); // s_mov_b32 s22, s20
-    assert_eq!(branches_named(&p, "s_cbranch_execz"), 1);
-    // (s22 comes back through a phi of the inner join whose two arguments are copies of one
-    // value: only `deep` follows it)
-    assert!(ir::without_skips(&p, false).is_none());
-    let deep = ir::without_skips(&p, true).expect("left out");
-    assert_eq!(branches_named(&deep, "s_cbranch_execz"), 0);
-}
-
-#[test]
-fn a_skip_whose_parked_scalar_an_inner_branch_changes_is_kept() {
-    let p = parked_across_an_inner_branch(0xBE96_0387); // s_mov_b32 s22, 7
-    assert_eq!(branches_named(&p, "s_cbranch_execz"), 1);
-    assert!(ir::without_skips(&p, false).is_none());
-    assert!(ir::without_skips(&p, true).is_none());
+    eprintln!("ran on the hardware device: the gate's count over each console wave");
 }
 
 /// `v_writelane_b32 vN, sX, K`.

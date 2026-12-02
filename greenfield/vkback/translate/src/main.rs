@@ -38,7 +38,7 @@ fn meta(s: &HostShader, threads: Option<[u32; 3]>) -> String {
     }
     // Lane branches the console runs for every lane that stayed per lane, and why (victory-shader
     // `HostShader::kept_per_lane`): vkback counts the pipeline (rule 32).
-    if let Some(why) = s.kept_per_lane {
+    if let Some(why) = &s.kept_per_lane {
         write!(o, ",\"kept_per_lane\":{}", json_str(why)).unwrap();
     }
     o += "}";
