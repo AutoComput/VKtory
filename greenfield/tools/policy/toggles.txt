@@ -187,6 +187,7 @@ VICTORY_STREAM_NOTICE     debug    streaming notice
 VICTORY_STREAM_PRIORITY   tune     streaming thread priority
 VICTORY_TITLE_PRIORITIES  debug    title thread priorities (0 = off)
 VICTORY_UMEM_CPU_PROBE    debug    umem CPU probe: 1 = reads/writes of random cached-view pages; card = census of the 32-bit graphics reservation (cpuprobe/card.rs, vkback selfread/census.rs)
+VICTORY_CARD_PART         ab       piece numbers of the 32-bit graphics reservation (`3`, `3,4`, `all`) placed in CPU-mappable VRAM as their only copy, at their own address for the CPU and the GPU (xmem/cardpart.rs, umem card.rs); unset = host pages
 VICTORY_WALLS_TRACE       debug    security-walls trace level
 VICTORY_WINDOW            mode     <width>x<height> or 1 (1280x720): a framed title window (lifecycle.rs)
 VICTORY_XMA_DUMP          path     XMA audio dump folder

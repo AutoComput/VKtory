@@ -123,6 +123,7 @@ pub extern "system" fn XMemVirtualAlloc(
             if given.is_some() { super::memoutside::base_given(3, size, false); }
             super::cpuprobe::card_piece(base as usize, size, asked);
             census::piece(base as usize, size, asked);
+            cardpart::piece(base as usize, size, asked);
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -1119,6 +1120,7 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
 /// costs a map, a commit and an unmap (which flushes every core's TLB).
 /// False if a page is unknown or the host fails.
 pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
+    if let Some(r) = cardpart::write_physical(pages, offset, data) { return r; }
     let Some(runs) = runs(pages, offset, data.len()) else {
         return false;
     };
@@ -1174,6 +1176,7 @@ impl PageWindow {
 /// unknown, or a host failure), which `write_physical` then handles or
 /// reports.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
+    if cardpart::shown_any(pages, offset, len) { return None; }
     let runs = runs(pages, offset, len)?;
     let [(slice, n)] = runs.as_slice() else {
         return None;
@@ -1248,79 +1251,6 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
         } else {
             victory_gpu::title_memory_written(at, bytes, true);
         }
-    }
-}
-
-/// What the title's mapping calls cost since the last asking, for the
-/// streaming log, counted only while that log is on: calls, pages,
-/// milliseconds in all, the longest one's and waiting for the lock; the same
-/// of the GPU's page-mapping copies ([`map_alias`]; calls and milliseconds);
-/// and by system call (unmap, split, map, commit) how many and their
-/// milliseconds.
-static MAPPING: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
-
-pub(crate) fn map_costs() -> Option<String> {
-    let n: [u64; 15] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
-    let time = |i: usize| matches!(i, 2 | 3 | 4 | 6 | 8 | 10 | 12 | 14);
-    (n[0] + n[5] > 0).then(|| {
-        let all: Vec<String> = n
-            .iter()
-            .enumerate()
-            .map(|(i, &n)| if time(i) { n / 1_000_000 } else { n })
-            .map(|n| n.to_string())
-            .collect();
-        all.join("\t")
-    })
-}
-
-/// The system calls that change a mapping, as [`MAPPING`] counts them.
-#[derive(Clone, Copy)]
-enum Call {
-    Unmap = 7,
-    Split = 9,
-    Map = 11,
-    Commit = 13,
-}
-
-/// Runs `f`, a system call, and counts it while the streaming log is on.
-fn counted<T>(call: Call, f: impl FnOnce() -> T) -> T {
-    if !super::dstorage::stream_log::on() {
-        return f();
-    }
-    let started = std::time::Instant::now();
-    let done = f();
-    MAPPING[call as usize].fetch_add(1, Ordering::Relaxed);
-    MAPPING[call as usize + 1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    done
-}
-
-/// Counts a mapping call when dropped.
-struct Costed {
-    started: std::time::Instant,
-    /// `None`: a copy of mappings.
-    pages: Option<usize>,
-    waited: u64,
-}
-
-impl Costed {
-    fn begin(pages: Option<usize>) -> Option<Costed> {
-        super::dstorage::stream_log::on().then(|| Costed { started: std::time::Instant::now(), pages, waited: 0 })
-    }
-}
-
-impl Drop for Costed {
-    fn drop(&mut self) {
-        let ns = self.started.elapsed().as_nanos() as u64;
-        let Some(pages) = self.pages else {
-            MAPPING[5].fetch_add(1, Ordering::Relaxed);
-            MAPPING[6].fetch_add(ns, Ordering::Relaxed);
-            return;
-        };
-        for (i, n) in [1, pages as u64, ns].into_iter().enumerate() {
-            MAPPING[i].fetch_add(n, Ordering::Relaxed);
-        }
-        MAPPING[3].fetch_max(ns, Ordering::Relaxed);
-        MAPPING[4].fetch_add(self.waited, Ordering::Relaxed);
     }
 }
 
@@ -1508,6 +1438,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     {
         arrange(base, pages);
     }
+    // `VICTORY_CARD_PART`: card memory there makes no view.
+    if let Some(done) = cardpart::map(base, n, pages.as_deref()) { return done; }
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
@@ -1704,6 +1636,7 @@ pub fn refused_counts() -> [u64; 2] {
 
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
+    let ranges = &cardpart::aliases(ranges)[..];
     let _costed = Costed::begin(None);
     lift_thread();
     for &(to, from, len) in ranges {
@@ -1759,7 +1692,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
 /// Maps (page number not 0) or unmaps each address; false if a page is not
 /// the title's or the host refuses one.
 fn scatter(wanted: &[(usize, usize)]) -> bool {
-    let mut ok = true;
+    let (wanted, mut ok) = cardpart::scatter(wanted);
     let mut at = 0;
     while at < wanted.len() {
         let _busy = Busy::begin();
@@ -2009,6 +1942,15 @@ mod pool;
 
 /// Views of umem's pool pages.
 mod poolview;
+
+/// What the title's mapping calls cost, for the streaming log.
+mod costs;
+pub(crate) use costs::map_costs;
+use costs::{Call, Costed, counted};
+
+/// Pieces of the 32-bit graphics reservation in card memory (`VICTORY_CARD_PART`).
+mod cardpart;
+pub(crate) use cardpart::line as card_line;
 
 /// The title's working set and its transfers to the system.
 mod workingset;
@@ -2289,6 +2231,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    if let Some(r) = cardpart::virtual_free(address as usize, size, kind) { return r; }
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     // Splitting and joining placeholders changes nothing they show.
     const MEM_DECOMMIT: u32 = 0x4000;

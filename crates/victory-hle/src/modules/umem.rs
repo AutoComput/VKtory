@@ -46,7 +46,7 @@ mod codes {
     include!("../../../../greenfield/wine/codes.rs");
 }
 use codes::{
-    Call, OP_BUDGET, OP_COMMIT_ATTR, OP_CPU_READ_SLOW, OP_DECOMMIT, OP_INIT, OP_LAST_ERROR, OP_POOL_CREATE, OP_POOL_KIND,
+    Call, OP_BUDGET, OP_CARD_PLACE, OP_COMMIT_ATTR, OP_CPU_READ_SLOW, OP_DECOMMIT, OP_INIT, OP_LAST_ERROR, OP_POOL_CREATE, OP_POOL_KIND,
     OP_POOL_RELEASE, OP_POOL_VIEW, OP_STATS, OP_UNVIEW,
 };
 
@@ -216,6 +216,9 @@ fn summary() {
             ERRORS.load(Ordering::Relaxed),
         );
         if let Some(l) = super::memoutside::line() {
+            tracing::info!("{l}");
+        }
+        if let Some(l) = super::xmem::card_line() {
             tracing::info!("{l}");
         }
         if let Some(p) = POOL.get().and_then(Option::as_ref) {
@@ -576,6 +579,25 @@ pub(crate) fn pool_hide(at: usize, len: usize) {
         tracing::warn!(at = format_args!("{at:#x}"), len, ret = r.ret, error = %last_error(c), "umem: pool unview failed");
     }
     POOL_HIDDEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Card memory at `[at, at + len)` (`VICTORY_CARD_PART`, xmem/cardpart.rs), which is one placeholder of
+/// ours handed to umem: Ok((milliseconds the driver's allocation took, memory type)), or why not (the range is
+/// a placeholder again unless the text says otherwise).
+pub(crate) fn card_place(at: usize, len: usize) -> Result<(u64, u64), String> {
+    let Some(c) = client() else { return Err("umem is not on".into()) };
+    let r = call(c, OP_CARD_PLACE, &[at as u64, len as u64]);
+    if r.ret != 0 {
+        return Err(format!("{} (ret {})", last_error(c), r.ret));
+    }
+    Ok((r.o[0], r.o[1]))
+}
+
+/// Whether pool offset `offset` is backed by umem (`OP_POOL_KIND`): an unbacked page was never shown nor
+/// written, and reads zeros.
+pub(crate) fn pool_backed(offset: u64) -> bool {
+    let (Some(p), Some(Some(c))) = (POOL.get().and_then(Option::as_ref), CLIENT.get()) else { return true };
+    call(c, OP_POOL_KIND, &[p.id, offset]).ret >= 0
 }
 
 /// Where our own writes reach pool bytes `[offset, offset + len)` (offset 64 KiB aligned): the

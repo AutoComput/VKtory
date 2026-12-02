@@ -9,5 +9,5 @@
 #   reason it cannot be split; the maintainer approves each one.
  4019 greenfield/vkback/src/lib.rs
  2417 crates/victory-gpu/src/watch.rs
- 2351 crates/victory-hle/src/modules/xmem.rs
+ 2294 crates/victory-hle/src/modules/xmem.rs
  1820 crates/victory-hle/src/modules/dstorage.rs
