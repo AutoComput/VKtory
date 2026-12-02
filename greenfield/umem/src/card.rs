@@ -174,8 +174,11 @@ impl Memory {
         let block = st.next_block;
         st.next_block += 1;
         st.blocks.insert(block, BlockState { kind: Kind::Vram, extents: vec![crate::ExtentState { block_off: 0, len, chunk, chunk_off: 0 }], mappings: Default::default() });
-        // Bound for the GPU; the CPU mapping is the driver's (nothing of umem's is mapped there).
-        self.insert_mapping(&mut st, at, len, block, chunk, 0, true, false)?;
+        // Bound for the GPU; the CPU mapping is the driver's (nothing of umem's is mapped there). The memory
+        // stays the range's whatever happens here: the placeholder is gone.
+        if let Err(e) = self.insert_mapping(&mut st, at, len, block, chunk, 0, true, false) {
+            crate::loud::fail("umem card: the card memory is mapped but its binding failed (the GPU does not see it)", || format!("{at:#x}+{len:#x}: {e}"));
+        }
         drop(st);
         if !publish(at as u64, at as u64 + len) {
             crate::loud::fail("umem: more card ranges than the registry holds (this one is not told to vkback)", || format!("{at:#x}+{len:#x}"));
@@ -235,6 +238,8 @@ mod steer {
     use crate::{Error, Result};
 
     const GRAIN: usize = 64 << 10;
+    /// `MEM_COALESCE_PLACEHOLDERS` (not in windows-sys).
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     /// The top of the user address space looked at.
     const TOP: usize = 0x7fff_ffff_0000;
 
@@ -293,6 +298,10 @@ mod steer {
     /// `[at, at + len)` must be one placeholder the caller owns and nothing uses during the call.
     pub(super) unsafe fn allocate_at(device: &ash::Device, at: usize, len: u64, ty: u32) -> Result<vk::DeviceMemory> {
         let n = len as usize;
+        // Several whole placeholders (pieces split apart) joined into one first (fails harmlessly when the
+        // range is not exactly whole placeholders).
+        // SAFETY: the caller's placeholders.
+        unsafe { VirtualFree(at as *mut c_void, n, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) };
         let m = query(at);
         if m.BaseAddress as usize != at || m.RegionSize < n || m.State != MEM_RESERVE {
             return Err(Error::Setup(format!("{at:#x}+{n:#x} is not a placeholder (state {:#x}, region {:#x}+{:#x})", m.State, m.BaseAddress as usize, m.RegionSize)));
