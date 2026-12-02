@@ -429,7 +429,8 @@ impl Policy {
         // None copied although there is room: these blocks cannot be copied now (not a whole
         // block at their address, or not bindable). They cool like the ones left out of a batch
         // that copied some, so the armed blocks behind them get their turn.
-        let refused = n == 0 && m.room() >= take.len() as u64;
+        let room = m.room();
+        let refused = n == 0 && room >= take.len() as u64;
         // Every block got its own copy, or umem is asked which show one.
         let all = n as usize == take.len();
         for &(b, h) in take {
@@ -445,8 +446,9 @@ impl Policy {
                     self.blocks.insert(b, St::Watching(now, h));
                     self.due.push_back((now, b));
                 }
-            } else if self.first(b) && self.carry() {
-                // A priority block stays armed (`VKB_VC_PRIORITY`).
+            } else if self.first(b) && self.carry() && room == 0 {
+                // A priority block left out for want of room stays armed (`VKB_VC_PRIORITY`); one
+                // umem refuses while it has room cools like any other.
                 self.blocks.insert(b, St::Armed(h));
                 self.armed.push_back(b);
             } else {
