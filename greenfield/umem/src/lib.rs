@@ -21,6 +21,7 @@ mod mapping;
 pub mod loud;
 pub mod os;
 mod shadow;
+mod shadowcarry;
 mod chunksrc;
 mod fault;
 pub mod timeline;

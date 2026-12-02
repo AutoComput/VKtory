@@ -68,3 +68,38 @@ fn a_copy_goes_with_its_last_view_and_with_one_more_view() {
     h.mem.destroy_pool(pool).unwrap();
     assert_eq!(h.mem.stats().shadow_blocks, 0);
 }
+
+#[test]
+fn an_owned_copy_gets_the_chunks_the_cpu_wrote_and_keeps_what_the_gpu_wrote() {
+    let h = harness(small_cfg());
+    assert!(h.mem.shadow_own(), "host-visible VRAM slabs");
+    let at = window(4 * MIB);
+    let len = 2 * BLOCK;
+    let _src = h.mem.commit(Kind::GttCached, at, len).unwrap();
+    let _dst = h.mem.commit(Kind::GttCached, at + 2 * MIB as usize, len).unwrap();
+    let out = at + 2 * MIB as usize;
+    unsafe { fill(at, len, 0x5555_0000) };
+    assert_eq!(h.mem.shadow_promote_gpu_written(&[(at, len)]), 2);
+    assert_eq!(h.mem.shadow_carry(&[(at, len)]), (0, 0, 0), "an unchanged block sends nothing");
+    // The GPU writes chunk 10 of the first block (into the copy), the CPU one word of chunk 11 (into the host pages).
+    h.fill(at + 10 * 64, 64, 0xdead_beef);
+    unsafe { *((at + 11 * 64 + 8) as *mut u32) = 0x0bad_cafe };
+    assert_eq!(h.mem.shadow_carry(&[(at + 11 * 64, 4)]), (1, 1, 64), "one chunk of one block");
+    h.copy(at, out, len);
+    let w = |i: usize| unsafe { *((out + i * 4) as *const u32) };
+    assert!((0..16).all(|i| w(10 * 16 + i) == 0xdead_beef), "the GPU's chunk stays");
+    assert_eq!(w(11 * 16 + 2), 0x0bad_cafe, "the CPU's chunk arrives");
+    assert_eq!(w(11 * 16 + 3), 0x5555_0000 ^ (11 * 16 + 3), "the rest of it as before");
+    assert!(unsafe { holds(out + BLOCK as usize, BLOCK, 0x5555_0000 ^ (BLOCK as u32 / 4)) }, "the second block as filled");
+    // The host pages under the GPU's chunk keep the older bytes (no copy back).
+    assert_eq!(unsafe { *((at + 10 * 64) as *const u32) }, 0x5555_0000 ^ (10 * 16));
+    // A copy into title memory reaches the host pages through the chunk's own buffer.
+    let home = h.mem.shadow_home(at + 64, 128);
+    assert_eq!(home.len(), 1);
+    let (buf, off, from, n) = home[0];
+    assert_eq!((from, n), (0, 128));
+    let (sb, so, _) = h.mem.gpu_address_of(out + 10 * 64).unwrap();
+    h.gpu(|d, cb| unsafe { d.cmd_copy_buffer(cb, sb, buf, &[ash::vk::BufferCopy { src_offset: so, dst_offset: off, size: 64 }]) });
+    assert_eq!(unsafe { *((at + 64) as *const u32) }, 0xdead_beef);
+    assert_eq!(h.mem.shadow_demote(&[(at, len)]), 2);
+}

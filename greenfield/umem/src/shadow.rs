@@ -16,6 +16,10 @@
 //! Order: the binds go through `queue_bind` like every other, so GPU work submitted before reads
 //! the block where it was and work after reads it where it is; both hold the same bytes. A copy's
 //! slot is used again only once the flush that unbound it ran (`Shadow::resting`).
+//!
+//! Owned copies ([`Memory::shadow_own`], vkback `VKB_VRAM_COPY=6`): the slabs are VRAM the CPU
+//! writes through a mapping, so a block is copied in and made equal to its host pages by the CPU,
+//! 64 bytes at a time where they changed (`shadowcarry`), and the GPU may write the copy too.
 
 use crate::{bindable, Memory, State, WIN_SHIFT};
 use ash::vk;
@@ -24,14 +28,14 @@ use std::collections::{HashMap, VecDeque};
 /// The unit copied and bound.
 pub(crate) const BLOCK: u64 = 64 << 10;
 /// VRAM is taken in pieces of this size.
-const SLAB: u64 = 64 << 20;
-const SLOTS: u32 = (SLAB / BLOCK) as u32;
+pub(crate) const SLAB: u64 = 64 << 20;
+pub(crate) const SLOTS: u32 = (SLAB / BLOCK) as u32;
 /// Blocks copied in one submit (the state lock is held through the copy).
 const BATCH: usize = 512;
 
 /// `UMEM_SHADOW_MB` (tune, read once): the VRAM the copies may take, in MiB. Default 4096 where
 /// title memory is host memory (Windows), else 0 (no copies).
-fn limit() -> u64 {
+pub(crate) fn limit() -> u64 {
     static L: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *L.get_or_init(|| {
         let default = if cfg!(windows) { 4096 } else { 0 };
@@ -39,33 +43,42 @@ fn limit() -> u64 {
     })
 }
 
-struct Slab {
-    memory: vk::DeviceMemory,
-    buffer: vk::Buffer,
-    free: Vec<u32>,
+pub(crate) struct Slab {
+    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) buffer: vk::Buffer,
+    pub(crate) free: Vec<u32>,
+    /// Owned slabs: where the CPU writes the slab (mapped once), else 0.
+    pub(crate) ptr: usize,
+    /// Owned slabs: one hash per 64-byte chunk of each slot (`shadowcarry::PER_BLOCK` a slot).
+    pub(crate) hashes: Vec<u32>,
 }
 
-struct Entry {
-    slab: u32,
-    slot: u32,
+pub(crate) struct Entry {
+    pub(crate) slab: u32,
+    pub(crate) slot: u32,
     /// The title addresses the copy is bound at.
-    at: Vec<usize>,
+    pub(crate) at: Vec<usize>,
 }
 
 #[derive(Default)]
 pub(crate) struct Shadow {
-    slabs: Vec<Slab>,
+    pub(crate) slabs: Vec<Slab>,
     /// Chunk and chunk offset of a block -> its copy.
-    blocks: HashMap<(u32, u64), Entry>,
+    pub(crate) blocks: HashMap<(u32, u64), Entry>,
     /// Slots let go: (the bind flush that unbinds them, slab, slot), in flush order.
     resting: VecDeque<(u64, u32, u32)>,
     /// The VRAM memory type the title window takes (looked for once).
     ty: Option<Option<u32>>,
     cmd: Option<(vk::CommandPool, vk::CommandBuffer, vk::Fence)>,
+    /// [`Memory::shadow_own`]: the host-visible VRAM type new slabs take (None: plain slabs).
+    pub(crate) owned: Option<u32>,
+    /// Carries working on slabs and home views without the state lock (`shadowcarry`): no resting
+    /// slot is used again and no buried chunk is freed meanwhile.
+    pub(crate) carrying: u32,
 }
 
 /// The chunk block shown at title address `a` (a block's start, in a window), if a whole block is.
-fn block_at(st: &State, a: usize) -> Option<(u32, u64)> {
+pub(crate) fn block_at(st: &State, a: usize) -> Option<(u32, u64)> {
     let (&ms, m) = st.maps.range(..=a).next_back()?;
     if a + BLOCK as usize > ms + m.len as usize { return None; }
     let off = m.chunk_off + (a - ms) as u64;
@@ -75,7 +88,7 @@ fn block_at(st: &State, a: usize) -> Option<(u32, u64)> {
 impl Memory {
     /// A free slot, from a slab there is or a new one within the limit.
     unsafe fn shadow_slot(&self, st: &mut State) -> Option<(u32, u32)> {
-        if !st.shadow.resting.is_empty() {
+        if !st.shadow.resting.is_empty() && st.shadow.carrying == 0 {
             let done = self.flushes_done();
             while st.shadow.resting.front().is_some_and(|r| r.0 <= done) {
                 let (_, slab, slot) = st.shadow.resting.pop_front().unwrap();
@@ -86,6 +99,12 @@ impl Memory {
             return Some((i as u32, st.shadow.slabs[i].free.pop().unwrap()));
         }
         if (st.shadow.slabs.len() as u64 + 1) * SLAB > limit() { return None; }
+        if let Some(ty) = st.shadow.owned {
+            let s = self.owned_slab(ty)?;
+            st.shadow.slabs.push(s);
+            let n = st.shadow.slabs.len() - 1;
+            return Some((n as u32, st.shadow.slabs[n].free.pop().unwrap()));
+        }
         let ty = match st.shadow.ty {
             Some(t) => t,
             None => {
@@ -120,7 +139,7 @@ impl Memory {
             }
             return None;
         }
-        st.shadow.slabs.push(Slab { memory, buffer, free: (1..SLOTS).rev().collect() });
+        st.shadow.slabs.push(Slab { memory, buffer, free: (1..SLOTS).rev().collect(), ptr: 0, hashes: Vec::new() });
         Some((st.shadow.slabs.len() as u32 - 1, 0))
     }
 
@@ -227,20 +246,37 @@ impl Memory {
 
     /// Copies the whole 64 KiB blocks of the title ranges `ranges` (start, length) to VRAM and binds
     /// the copies where the blocks are shown. The caller holds every view of them read-only for the
-    /// CPU and calls [`Self::shadow_demote`] before one is written, and knows the GPU does not write
-    /// them. Returns the blocks copied by this call (0: the limit is reached, nothing fits, or the
-    /// blocks have their copies).
+    /// CPU and calls [`Self::shadow_demote`] before one is written (or, with owned copies,
+    /// [`Self::shadow_carry`] after), and knows the GPU does not write them (owned copies: has not
+    /// written them while their host pages were bound; it may write the copies). Returns the blocks
+    /// copied by this call (0: the limit is reached, nothing fits, or the blocks have their copies).
     pub fn shadow_promote(&self, ranges: &[(usize, u64)]) -> u64 {
+        self.promote(ranges, false)
+    }
+
+    /// [`Self::shadow_promote`] for blocks the GPU may have written while their host pages were
+    /// bound (owned copies, vkback `VKB_VRAM_COPY=6`): the GPU work submitted so far is waited for
+    /// before the blocks are copied (`owned_fill`). The GPU may write the copies afterwards.
+    pub fn shadow_promote_gpu_written(&self, ranges: &[(usize, u64)]) -> u64 {
+        self.promote(ranges, true)
+    }
+
+    /// `gpu`: wait for the reader's work before an owned copy is filled (`owned_fill`).
+    fn promote(&self, ranges: &[(usize, u64)], gpu: bool) -> u64 {
         if limit() == 0 || self.copy_queue.is_none() || crate::binds::lazy_unbind_on() { return 0; }
         let _after = self.send_after();
         let mut st = self.lock_state();
+        // Waiting: what is queued goes first, so the binds made here are not flushed while the
+        // lock is held (no range of theirs is pending twice, and they stay under `MAX_PENDING`).
+        if gpu { self.flush_binds(&mut st); }
+        let batch = if gpu { BATCH / 2 } else { BATCH };
         let mut jobs: Vec<((u32, u64), u32, u32)> = Vec::new();
         'all: for &(start, len) in ranges {
             let mut a = (start as u64).next_multiple_of(BLOCK) as usize;
             while a as u64 + BLOCK <= start as u64 + len {
                 if let Some(key) = block_at(&st, a) {
                     if !st.shadow.blocks.contains_key(&key) && !jobs.iter().any(|j| j.0 == key) {
-                        if jobs.len() == BATCH { break 'all; }
+                        if jobs.len() == batch { break 'all; }
                         let Some((slab, slot)) = (unsafe { self.shadow_slot(&mut st) }) else { break 'all };
                         jobs.push((key, slab, slot));
                     }
@@ -249,9 +285,15 @@ impl Memory {
             }
         }
         if jobs.is_empty() { return 0; }
-        let copies: Vec<_> = jobs.iter().map(|&((chunk, off), slab, slot)|
+        // Owned slabs are filled by the CPU, the others by a GPU copy.
+        let (owned, plain): (Vec<_>, Vec<_>) = jobs.iter().partition(|j| st.shadow.slabs[j.1 as usize].ptr != 0);
+        let copies: Vec<_> = plain.iter().map(|&&((chunk, off), slab, slot)|
             (st.chunks[&chunk].buffer, off, st.shadow.slabs[slab as usize].buffer, u64::from(slot) * BLOCK)).collect();
-        if !unsafe { self.shadow_copy(&mut st, &copies) } {
+        let mut waited = None;
+        // SAFETY: the chunk buffers and the slab buffers are live while the state lock is held.
+        let filled = (copies.is_empty() || unsafe { self.shadow_copy(&mut st, &copies) })
+            && (owned.is_empty() || { waited = self.owned_fill(&mut st, &owned, gpu); waited.is_some() });
+        if !filled {
             for &(_, slab, slot) in &jobs { st.shadow.slabs[slab as usize].free.push(slot); }
             return 0;
         }
@@ -275,12 +317,14 @@ impl Memory {
             }
         }
         let mut done = 0;
+        let mut bound_owned = Vec::new();
         for (key, slab, slot) in jobs {
             let addrs = at.remove(&key).flatten().filter(|v| !v.is_empty());
             let memory = st.shadow.slabs[slab as usize].memory;
             let bound = addrs.filter(|v| v.iter().all(|&a| self.queue_bind(&mut st, a, BLOCK, memory, u64::from(slot) * BLOCK).is_ok()));
             match bound {
                 Some(v) => {
+                    if st.shadow.slabs[slab as usize].ptr != 0 { bound_owned.push((key, slab, slot)); }
                     st.shadow.blocks.insert(key, Entry { slab, slot, at: v });
                     st.chunks.get_mut(&key.0).unwrap().shadowed += 1;
                     done += 1;
@@ -291,6 +335,7 @@ impl Memory {
                 }
             }
         }
+        if gpu && !bound_owned.is_empty() { self.owned_settle(&mut st, &bound_owned, waited.unwrap_or(0)); }
         st.stats.shadow_copied += done;
         st.stats.shadow_blocks = st.shadow.blocks.len() as u64;
         done
@@ -349,22 +394,14 @@ impl Memory {
     pub fn shadow_refresh(&self, ranges: &[(usize, u64)]) -> u64 {
         // Before the state lock: its drop sends binds and takes that lock itself.
         let _after = self.send_after();
-        let mut keys: Vec<(u32, u64)> = Vec::new();
-        {
-            let st = self.lock_state();
-            if st.shadow.blocks.is_empty() { return 0; }
-            for &(start, len) in ranges {
-                let mut a = (start as u64 / BLOCK * BLOCK) as usize;
-                while (a as u64) < start as u64 + len {
-                    let key = st.maps.range(..=a).next_back().filter(|(&ms, m)| a < ms + m.len as usize)
-                        .map(|(&ms, m)| (m.chunk, (m.chunk_off + (a - ms) as u64) / BLOCK * BLOCK));
-                    if let Some(key) = key.filter(|k| st.shadow.blocks.contains_key(k)) { keys.push(key); }
-                    a += BLOCK as usize;
-                }
-            }
-        }
+        let mut keys = self.copied_keys(ranges);
         keys.sort_unstable();
         keys.dedup();
+        self.refresh_keys(&keys)
+    }
+
+    /// [`Self::shadow_refresh`] of the blocks `keys` (chunk, chunk offset), by GPU copies.
+    pub(crate) fn refresh_keys(&self, keys: &[(u32, u64)]) -> u64 {
         let mut done = 0;
         for part in keys.chunks(BATCH) {
             let mut st = self.lock_state();
@@ -384,6 +421,23 @@ impl Memory {
             st.stats.shadow_blocks = st.shadow.blocks.len() as u64;
         }
         done
+    }
+
+    /// The blocks (chunk, chunk offset) the title ranges `ranges` touch that have a copy.
+    pub(crate) fn copied_keys(&self, ranges: &[(usize, u64)]) -> Vec<(u32, u64)> {
+        let mut keys: Vec<(u32, u64)> = Vec::new();
+        let st = self.lock_state();
+        if st.shadow.blocks.is_empty() { return keys; }
+        for &(start, len) in ranges {
+            let mut a = (start as u64 / BLOCK * BLOCK) as usize;
+            while (a as u64) < start as u64 + len {
+                let key = st.maps.range(..=a).next_back().filter(|(&ms, m)| a < ms + m.len as usize)
+                    .map(|(&ms, m)| (m.chunk, (m.chunk_off + (a - ms) as u64) / BLOCK * BLOCK));
+                if let Some(key) = key.filter(|k| st.shadow.blocks.contains_key(k)) { keys.push(key); }
+                a += BLOCK as usize;
+            }
+        }
+        keys
     }
 
     /// Teardown (the device is idle).

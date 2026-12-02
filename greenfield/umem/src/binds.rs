@@ -437,6 +437,30 @@ impl Memory {
         }
     }
 
+    /// The last value the reader published on its timeline (`reader_submitted`).
+    pub(crate) fn reader_value(&self) -> u64 { self.order().reader_submitted.load(Ordering::Acquire) }
+
+    /// Waits on the CPU until the reader's timeline passed every submission published so far
+    /// (`reader_submitted`), logging every 5 s and giving up after `limit_s` seconds. Returns the
+    /// value waited for (any value when no reader is registered: nothing records against umem's
+    /// memory), None on timeout or error.
+    pub(crate) fn reader_wait(&self, limit_s: u64) -> Option<u64> {
+        let o = self.order();
+        let v = o.reader_submitted.load(Ordering::Acquire);
+        let raw = o.reader.load(Ordering::Acquire);
+        if raw == 0 || v == 0 { return Some(v); }
+        let (s, vals) = ([<vk::Semaphore as vk::Handle>::from_raw(raw)], [v]);
+        for i in 0..limit_s.div_ceil(5).max(1) {
+            // SAFETY: the reader's semaphore stays valid while registered (it unregisters before destroying it).
+            match unsafe { self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&vals), 5_000_000_000) } {
+                Ok(()) => return Some(v),
+                Err(vk::Result::TIMEOUT) => self.log(&format!("umem: waiting for reader value {v} ({} s)", (i + 1) * 5)),
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
     /// The number of the last flush that ran on the GPU.
     pub(crate) fn flushes_done(&self) -> u64 {
         unsafe { self.device.get_semaphore_counter_value(self.order().tl) }.unwrap_or(0)
@@ -562,7 +586,8 @@ impl Memory {
     /// Frees the buried chunks whose flush ran and whose reader work is done (`reader_reserve`).
     pub(crate) fn reap(&self, st: &mut State) {
         let o = self.order();
-        if st.graveyard.is_empty() { return; }
+        // A carry reads chunks through their home views without the state lock (`shadowcarry`).
+        if st.graveyard.is_empty() || st.shadow.carrying != 0 { return; }
         let done = unsafe { self.device.get_semaphore_counter_value(o.tl) }.unwrap_or(0);
         // No reader registered: nothing records against umem's memory (tests, teardown).
         let reader = o.reader.load(Ordering::Acquire);
