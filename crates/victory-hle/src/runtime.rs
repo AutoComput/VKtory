@@ -33,6 +33,13 @@ pub fn set_image_path(base: usize, path: &Path) {
     paths.push((base, path));
 }
 
+/// Bases of the title images mapped now (the main one and its own DLLs).
+pub fn title_images() -> Vec<usize> {
+    let mut bases: Vec<usize> = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(b, _)| *b).collect();
+    bases.extend(main_image().filter(|m| !bases.contains(m)));
+    bases
+}
+
 /// Forgets a title image that was unmapped again.
 pub fn forget_image(base: usize) {
     let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());

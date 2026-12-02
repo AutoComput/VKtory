@@ -276,6 +276,10 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+/// Frames presented so far ([`FRAMES`]).
+pub(crate) fn frames_presented() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
+}
 
 /// A present: recorded; vkback shows the first plane's first resource in the title's window.
 extern "system" fn present(

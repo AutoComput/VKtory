@@ -1638,14 +1638,14 @@ fn into_destination(
         // from guarding the range again meanwhile; its guarded blocks are opened
         // ahead without one ([`victory_gpu::kernel_will_write`]: a lock-free look,
         // the guards' lock only when a block there is guarded).
-        // Both take the guards' lock, which the renderer holds while it guards blocks
-        // again: the workers waited 0.45 ms a request for it in the stream-in (dstor
-        // m3), more than they spent decoding. The bytes are noted written after the
-        // copy as before. Upstream and the D3D12 path open every address destination
-        // (the comment there names raw reads). It was the A/B switch
+        // Both take the guards' lock, which the renderer holds while it guards blocks again: the workers
+        // waited 0.45 ms a request for it in the stream-in (dstor m3), more than they spent decoding. The
+        // bytes are noted written after the copy as before. Upstream and the D3D12 path open every address
+        // destination (the comment there names raw reads). It was the A/B switch
         // `VICTORY_DSTORAGE_USER_COPY`, removed in the merge (rule 28; notice + copy
         // 445 -> 183-289 us a request, kept under rule 26, dstorage.md).
         let kernel = request.options & (ZLIB | BCPACK | MEMORY_SOURCE) == 0;
+        victory_gpu::census::own(victory_gpu::census::DSTORAGE_DESTINATION, request.destination as usize, len);
         let writing = if kernel {
             Some(timed(Stage::Notice, || victory_gpu::kernel_writing(request.destination as usize, len)))
         } else {

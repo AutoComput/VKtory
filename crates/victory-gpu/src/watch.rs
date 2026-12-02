@@ -1807,13 +1807,12 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
+    crate::census::kernel(at, len);
     if !light() || PROTECTED.any(at / BLOCK, last) {
         let mut g = guards_timed();
         let opened = open(&mut g, at, at.saturating_add(len));
         #[cfg(feature = "diagnostics")]
-        {
-            tally(6, opened as u64);
-        }
+        tally(6, opened as u64);
         let _ = opened;
     }
     live_note(at, len);
@@ -1832,6 +1831,7 @@ pub struct KernelWrite(usize, usize);
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    crate::census::kernel(at, len);
     {
         let mut g = guards_timed();
         open(&mut g, at, at.saturating_add(len));

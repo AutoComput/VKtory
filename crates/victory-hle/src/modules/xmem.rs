@@ -125,10 +125,9 @@ pub extern "system" fn XMemVirtualAlloc(
     let given = (!base.is_null()).then(|| super::memoutside::class_of(base as usize));
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
-            if given.is_some() {
-                super::memoutside::base_given(3, size, false);
-            }
+            // Part of a placeholder the title split: it stays one (its protection noted for the CPU census).
+            if given.is_some() { super::memoutside::base_given(3, size, false); }
+            super::cpuprobe::card_piece(base as usize, size, asked);
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -216,11 +215,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if whole && !at.is_null() {
         committed_whole().insert(at as usize, size);
     }
-    // (the title asks for its 32-bit heap with kind 0x42000,
-    // without the 64 KiB page bits: not `placeholder` above, though the host
-    // makes a placeholder of it all the same.)
+    // (the title asks for its 32-bit heap with kind 0x42000, without the 64 KiB page bits: not
+    // `placeholder` above, though the host makes a placeholder of it all the same.)
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
+        super::cpuprobe::card_reserved(at as usize, size, asked);
     }
     note_protection(asked, kind, flags, at as usize, size);
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 {

@@ -98,6 +98,7 @@ pub(crate) fn allocated(start: u64, len: u64) {
 
 /// Pool bytes `[offset, offset + len)` were shown at `at`.
 pub(crate) fn shown(at: usize, len: usize, offset: u64) {
+    super::cpuprobe::view_changed(at, len);
     let mut s = state();
     let c = class_in(&s.spaces, at);
     let mut p = offset / PAGE;
@@ -133,6 +134,7 @@ pub(crate) fn windowed(first: u64, n: u64) {
 
 /// The view `[at, at + len)` of pool pages is gone.
 pub(crate) fn hidden(at: usize, len: usize) {
+    super::cpuprobe::view_changed(at, len);
     let mut s = state();
     let (first, end) = (at / PAGE as usize, (at + len).div_ceil(PAGE as usize));
     for v in first..end {

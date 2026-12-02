@@ -158,6 +158,7 @@ fn load() -> Option<Client> {
 /// caller per 5 s: "CPU read of VRAM: X MB by <caller>". True without umem (or with a unix
 /// library that cannot tell: umem-unix).
 pub(crate) fn cpu_read_ok(at: usize, len: usize, caller: &'static str) -> bool {
+    super::cpuprobe::hle_read(at, len, caller);
     let Some(Some(c)) = CLIENT.get() else { return true };
     if call(c, OP_CPU_READ_SLOW, &[at as u64, len as u64]).ret != 1 {
         return true;

@@ -1,26 +1,34 @@
 //! The renderer's reads of this process's own memory (title memory): `read_self` and `peek_small`
 //! (moved from live.rs).
 
+use std::panic::Location;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 
 /// umem, for the reads' placement check ([`read_self`]).
 pub(crate) static UMEM: std::sync::OnceLock<Arc<umem::Memory>> = std::sync::OnceLock::new();
 
+mod census;
+
 /// Reads `out.len()` bytes at `addr` of this process; false when any of it is not mapped, or is
 /// VRAM / write-combined GTT (umem's checked entry point: counted and warned, never read).
+#[track_caller]
 pub fn read_self(addr: u64, out: &mut [u8]) -> bool {
-    read_self_inner(addr, out)
+    read_self_inner(addr, out, Location::caller())
 }
 
-fn read_self_inner(addr: u64, out: &mut [u8]) -> bool {
+fn read_self_inner(addr: u64, out: &mut [u8], at: &'static Location<'static>) -> bool {
     if addr == 0 || out.is_empty() {
         return out.is_empty();
     }
-    if UMEM.get().is_some_and(|m| !m.cpu_read_ok(addr as usize, out.len() as u64, "vkback live read_self")) {
+    let slow = UMEM.get().is_some_and(|m| !m.cpu_read_ok(addr as usize, out.len() as u64, "vkback live read_self"));
+    if census::on() {
+        census::note("read_self", at, addr, out.len(), slow);
+    }
+    if slow {
         return false;
     }
-    read_own(addr, out)
+    read_own(addr, out) || (census::on() && census::retry(addr, || read_own(addr, out)))
 }
 
 #[cfg(unix)]
@@ -52,7 +60,12 @@ fn read_own(addr: u64, out: &mut [u8]) -> bool {
 /// through a pipe, whose write copies from our own address space with the kernel's fault-safe
 /// copy (EFAULT, never a signal) and, unlike `process_vm_readv`, works on umem's PFN mappings. For
 /// small reads only: from VRAM it is slow per byte, which does not matter for 8.
+#[track_caller]
 pub fn peek_small(addr: u64, out: &mut [u8]) -> bool {
+    if census::on() {
+        census::note("peek_small", Location::caller(), addr, out.len(), false);
+        return peek_small_inner(addr, out) || census::retry(addr, || peek_small_inner(addr, out)) || peek_backing(addr, out);
+    }
     peek_small_inner(addr, out) || peek_backing(addr, out)
 }
 

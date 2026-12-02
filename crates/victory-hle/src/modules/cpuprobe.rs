@@ -12,6 +12,9 @@
 //! Known risks of a probe run (why it is off by default and its runs are not picture runs): a kernel write
 //! (ReadFile) into a page while it has no access fails (EFAULT) instead of faulting; a guard that changes a sampled
 //! page's protection during the window is overwritten by the restore.
+//!
+//! `VICTORY_UMEM_CPU_PROBE=card`: the census of the title's 32-bit graphics reservation instead ([`card`]): who reads
+//! and writes it on the CPU, per piece the title split it into.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -33,8 +36,12 @@ pub(crate) fn on() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
-/// Starts the probe if `VICTORY_UMEM_CPU_PROBE=1`.
+mod card;
+pub(crate) use card::{at_exit, card_piece, card_reserved, hle_read, view_changed};
+
+/// Starts the probe if `VICTORY_UMEM_CPU_PROBE=1`, the census if `=card`.
 pub(crate) fn start() {
+    card::start();
     if !std::env::var("VICTORY_UMEM_CPU_PROBE").is_ok_and(|v| v.trim() == "1") || ON.swap(true, Ordering::Relaxed) {
         return;
     }
