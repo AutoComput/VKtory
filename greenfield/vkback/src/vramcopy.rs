@@ -125,6 +125,8 @@ pub(crate) struct Policy {
     /// [`owned`]: blocks the GPU writes that are candidates all the same: copied after a wait
     /// for the GPU work before (umem `shadow_promote_gpu_written`).
     gpu_owned: HashSet<u64>,
+    /// Copies found gone in umem and watched again or forgotten.
+    lost: u64,
     /// [`owned`]: blocks that got chunks, chunks and bytes carried since the last line.
     pub(crate) carried: [u64; 3],
     pub(crate) copied: u64,
@@ -473,6 +475,27 @@ impl Policy {
         }
         if self.last_line.is_none_or(|t| now.duration_since(t) > Duration::from_secs(5)) && !self.blocks.is_empty() {
             self.last_line = Some(now);
+            // Copies umem let go on its own (the pages were mapped anew or got one more view): a
+            // block still mapped is watched again, one that is not is no candidate any more.
+            let lost: Vec<(u64, u8)> = self.blocks.iter().filter_map(|(&b, st)| match st {
+                St::Copied(h) if !m.shows_copy(b * PAGE) => Some((b, *h)),
+                _ => None,
+            }).collect();
+            if !lost.is_empty() {
+                self.seen.clear();
+            }
+            for &(b, h) in &lost {
+                if backing(b * PAGE).is_some() && !self.backing_wet(b, &backing) {
+                    self.watch(b, h, now, &backing);
+                } else {
+                    self.blocks.remove(&b);
+                    self.out.push((b * PAGE, PAGE | UNGUARD));
+                }
+            }
+            self.lost += lost.len() as u64;
+            if !self.out.is_empty() {
+                umem::lockwait::lock(&GUARD_REQUESTS).unwrap_or_else(|e| e.into_inner()).append(&mut self.out);
+            }
             let (mut w, mut c, mut h) = (0u64, 0u64, 0u64);
             for st in self.blocks.values() {
                 match st {
@@ -481,8 +504,8 @@ impl Policy {
                     St::Hot(_) => h += 1,
                 }
             }
-            let mut line = format!("vram copies: blocks copied {c} ({} MB; umem holds {}), watched {w}, written lately {h}, GPU-written {} ({}), pages GPU-written {}; copies made {} let go {} refreshed {} in {} calls",
-                c * PAGE >> 20, m.held(), self.wet.len(), Self::WHY.iter().zip(self.wet_why).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", "), self.wet_backing.len(), self.copied, self.let_go, self.refreshed[0], self.refreshed[1]);
+            let mut line = format!("vram copies: blocks copied {c} ({} MB; umem holds {}), watched {w}, written lately {h}, GPU-written {} ({}), pages GPU-written {}; copies made {} let go {} found gone {} refreshed {} in {} calls",
+                c * PAGE >> 20, m.held(), self.wet.len(), Self::WHY.iter().zip(self.wet_why).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", "), self.wet_backing.len(), self.copied, self.let_go, self.lost, self.refreshed[0], self.refreshed[1]);
             if self.owned == Some(true) {
                 let [b, k, n] = std::mem::take(&mut self.carried);
                 line += &format!("; owned: GPU-written candidates {}, carried since the last line {b} blocks, {k} chunks, {:.1} MB", self.gpu_owned.len(), n as f64 / 1e6);
