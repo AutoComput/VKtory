@@ -2,7 +2,7 @@
 use super::*;
 
 impl Live {
-    pub(super) fn present(&mut self, resources: &[u64]) {
+    pub(super) fn present(&mut self, planes: u32, resources: &[u64]) {
         // Debug trigger files are polled by `triggers.rs`, off this thread; take their bits once. A bit can come
         // from a stat made before this thread removed the file (the work can outlast the 20 ms poll), so each
         // use checks its file again; a probe frame in progress ends at the next present whatever the bits say.
@@ -232,6 +232,14 @@ impl Live {
         self.be.pf("present: pipelines (compile hold, collect, warm-up, sweep)", t0);
         let Some(&src) = self.present_hint.as_ref().or(resources.first()) else { return };
         let Some((img, w, h, fmt)) = self.be.image_of(src) else { return };
+        // The console's display shows every presented plane, the second (the interface) over the first
+        // (the scene); this window shows one image. A present of more than one plane is a loud error
+        // until the planes are composed: the first lines name the image shown and where it came from.
+        if planes > 1 {
+            self.be.fail("present of more than one plane: only one image is shown (the others are lost)", || {
+                format!("planes {planes}, plane 0 resources {resources:x?}, shown {src:#x} ({}) {w}x{h} {fmt:?}", if self.present_hint.is_some() { "the last texture barrier into the present layout" } else { "plane 0's first resource" })
+            });
+        }
         if self.lag > self.lag_limit || !complete {
             return;
         }

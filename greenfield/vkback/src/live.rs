@@ -773,7 +773,7 @@ impl Live {
                 *v = (*v).max(*value);
                 self.release(false);
             }
-            Call::Present { resources, .. } => {
+            Call::Present { planes, resources, .. } => {
                 // victory-gpu: what a queue still holds at a present runs now, whatever it waits
                 // for (a wait is not kept across frames).
                 let t0 = crate::tick::Tick::now();
@@ -788,7 +788,7 @@ impl Live {
                     self.obj(r, seq);
                 }
                 let t0 = crate::tick::Tick::now();
-                self.present(resources);
+                self.present(*planes, resources);
                 self.be.pf("present: total of present()", t0);
                 crate::lat::ev("shown", self.stats.presents, 0);
                 let t0 = crate::tick::Tick::now();
