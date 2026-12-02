@@ -229,6 +229,9 @@ pub(crate) fn frame_presented() {
         // SAFETY: as in `send`; a1 = 0 asks for the counters.
         unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_DONE, (&raw mut call).cast()) };
     }
+    if let Some(l) = crate::watch::reports_line() {
+        tracing::info!("{l}");
+    }
     let lw: Vec<u64> = LIVE_WAITS.iter().map(|a| a.swap(0, Relaxed)).collect();
     tracing::info!(
         "vkback standalone event stream since the last line: buffer waits {} ({:.1} ms), sending waits {} ({:.1} ms), cover prunings {} ({:.1} ms), write faults opened {}, blocks guarded again {}",

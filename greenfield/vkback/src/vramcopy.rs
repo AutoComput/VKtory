@@ -34,6 +34,9 @@ use std::time::{Duration, Instant};
 
 /// A watched block is copied after this long without a write.
 const QUIET: Duration = Duration::from_millis(1000);
+/// A block whose guard was asked for longer ago than this without a report counts as stuck (the
+/// log line; `VKB_VC_STUCK`).
+const STUCK: Duration = Duration::from_secs(10);
 /// A written block is watched again after this long, doubled each time up to `<< HEAT_MAX`.
 const COOL: Duration = Duration::from_millis(2000);
 const HEAT_MAX: u8 = 5;
@@ -127,6 +130,9 @@ pub(crate) struct Policy {
     gpu_owned: HashSet<u64>,
     /// Copies found gone in umem and watched again or forgotten.
     lost: u64,
+    /// [`carry`]: blocks asked to be guarded with a report, and blocks armed by one (`VKB_VC_STUCK`).
+    asked: u64,
+    arms: u64,
     /// [`owned`]: blocks that got chunks, chunks and bytes carried since the last line.
     pub(crate) carried: [u64; 3],
     pub(crate) copied: u64,
@@ -177,6 +183,8 @@ fn textures_dry() -> bool {
 
 mod census;
 pub mod gpuview;
+mod stuck;
+use stuck::stuck_on;
 
 /// Reasons a block is GPU-written (`Policy::WHY`).
 const WHYS: usize = 7;
@@ -244,6 +252,7 @@ impl Policy {
     fn watch(&mut self, b: u64, heat: u8, now: Instant, backing: &dyn Fn(u64) -> Option<(u64, u64)>) {
         self.blocks.insert(b, St::Watching(now, heat));
         if self.carry() {
+            self.asked += 1;
             self.out.push((b * PAGE, PAGE | REPORT));
         } else {
             self.due.push_back((now, b));
@@ -366,6 +375,7 @@ impl Policy {
                 if let Some(&St::Watching(_, h)) = self.blocks.get(&b) {
                     self.blocks.insert(b, St::Armed(h));
                     self.armed.push_back(b);
+                    self.arms += 1;
                 }
             }
         }
@@ -497,21 +507,31 @@ impl Policy {
             if !self.out.is_empty() {
                 umem::lockwait::lock(&GUARD_REQUESTS).unwrap_or_else(|e| e.into_inner()).append(&mut self.out);
             }
-            let (mut w, mut c, mut h) = (0u64, 0u64, 0u64);
+            let (mut w, mut c, mut h, mut a, mut old) = (0u64, 0u64, 0u64, 0u64, 0u64);
             for st in self.blocks.values() {
                 match st {
-                    St::Watching(..) | St::Armed(_) => w += 1,
+                    St::Watching(t, _) => {
+                        w += 1;
+                        old += u64::from(now.duration_since(*t) > STUCK);
+                    }
+                    St::Armed(_) => {
+                        w += 1;
+                        a += 1;
+                    }
                     St::Copied(_) => c += 1,
                     St::Hot(_) => h += 1,
                 }
             }
-            let mut line = format!("vram copies: blocks copied {c} ({} MB; umem holds {}), watched {w}, written lately {h}, GPU-written {} ({}), pages GPU-written {}; copies made {} let go {} found gone {} refreshed {} in {} calls",
-                c * PAGE >> 20, m.held(), self.wet.len(), Self::WHY.iter().zip(self.wet_why).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", "), self.wet_backing.len(), self.copied, self.let_go, self.lost, self.refreshed[0], self.refreshed[1]);
+            let mut line = format!("vram copies: blocks copied {c} ({} MB; umem holds {}), watched {w} (armed {a}, budget {}; waiting for the guard's report {}, of them asked over {} s ago {old}), written lately {h}, GPU-written {} ({}), pages GPU-written {}; copies made {} let go {} found gone {} refreshed {} in {} calls",
+                c * PAGE >> 20, m.held(), if self.full.is_some() { "full" } else { "not full" }, w - a, STUCK.as_secs(), self.wet.len(), Self::WHY.iter().zip(self.wet_why).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", "), self.wet_backing.len(), self.copied, self.let_go, self.lost, self.refreshed[0], self.refreshed[1]);
             if self.owned == Some(true) {
                 let [b, k, n] = std::mem::take(&mut self.carried);
                 line += &format!("; owned: GPU-written candidates {}, carried since the last line {b} blocks, {k} chunks, {:.1} MB", self.gpu_owned.len(), n as f64 / 1e6);
             }
             line += &format!("; stores by address: targets registered by buffer {}, by texture {}, by reach {}", self.by_address.counts[0], self.by_address.counts[1], self.by_address.counts[2]);
+            if stuck_on() {
+                line += &self.stuck_line(now, &backing);
+            }
             return Some(line);
         }
         None

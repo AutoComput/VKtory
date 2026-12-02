@@ -2309,7 +2309,7 @@ pub(crate) use umemranges::gpu_only_blocks;
 use umemranges::{umem_has, umem_overlaps};
 mod live;
 use live::{live_note, live_reopen};
-pub(crate) use live::{live_guard, live_take_written};
+pub(crate) use live::{live_guard, live_take_written, reports_line};
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.

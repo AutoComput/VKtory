@@ -312,17 +312,58 @@ pub(crate) fn live_guard(ranges: &[(u64, u64)]) {
         }
         let _ = began;
     }
+    let stuck = stuck_on();
+    if stuck {
+        REPORTS[0].fetch_add(report.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     if reading.is_some() {
         let (uncovered, held_off) = live_protect(&mut g, &mut l.covers, fresh.into_iter());
         for b in &held_off {
             report.remove(b);
         }
+        if stuck {
+            let unguarded: Vec<usize> = report.iter().copied().filter(|&b| !g.protected.contains(b)).collect();
+            let umem = unguarded.iter().filter(|&&b| umem_has(b * BLOCK)).count();
+            let other = unguarded.iter().filter(|&&b| !is_view(b * BLOCK, (b + 1) * BLOCK)).count();
+            for (i, n) in [(1, report.len()), (3, held_off.len()), (5, unguarded.len()), (6, umem), (7, other)] {
+                REPORTS[i].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         l.rearm.extend(held_off);
         live_written().extend(uncovered.into_iter().chain(report).map(|b| (b * BLOCK, (b + 1) * BLOCK)));
     } else {
+        if stuck {
+            REPORTS[2].fetch_add(report.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         // Told when they are guarded, as every block guarded from `rearm` is.
         l.rearm.extend(fresh);
     }
+}
+
+/// `VKB_VC_STUCK=1` (debug; vkback vramcopy/stuck.rs): counts of guard requests with [`REPORT`]
+/// for the `vkback guard reports:` line ([`reports_line`]).
+fn stuck_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VKB_VC_STUCK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Since the start, in blocks: asked with [`REPORT`]; told at once; put off while a remapping was
+/// under way; put off while the kernel wrote them or a remapping changed them; told later when
+/// guarded (`rearm`, any block); told at once although not read-only, and of those the ones umem
+/// maps for the CPU, and the ones that are no title memory or a view now ([`is_view`]).
+static REPORTS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// With `VKB_VC_STUCK=1`, the counts of [`REPORTS`] and the blocks put off now.
+pub(crate) fn reports_line() -> Option<String> {
+    if !stuck_on() {
+        return None;
+    }
+    let n: Vec<u64> = REPORTS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    let put_off = live().rearm.len();
+    Some(format!(
+        "vkback guard reports: blocks asked with a report {}, told at once {} (of them not read-only {}: umem-mapped {}, no title memory {}), put off during a remapping {}, put off while busy {}, told later when guarded {}; put off now {put_off}",
+        n[0], n[1], n[5], n[6], n[7], n[2], n[3], n[4]
+    ))
 }
 
 /// What was written since the last batch (merged ranges), with vkback's blocks among it guarded
@@ -386,6 +427,7 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize)> {
         for &b in rearmed.difference(&told) {
             if !held_off.contains(&b) {
                 merged.push((b * BLOCK, (b + 1) * BLOCK));
+                REPORTS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         l.rearm.extend(held_off);
