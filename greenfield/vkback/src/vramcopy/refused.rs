@@ -39,7 +39,7 @@ struct Map {
     cpu: bool,
     blocks: u64,
     why: [u64; umem::WHY_NOT.len()],
-    hot_why: [u64; 3],
+    hot_why: [u64; Policy::HOT_WHY.len()],
 }
 
 impl Policy {
@@ -58,12 +58,12 @@ impl Policy {
         hot.sort_unstable();
         let addrs: Vec<usize> = hot.iter().map(|&b| (b * PAGE) as usize).collect();
         let why = m.shadow_why_not(&addrs);
-        let mut by = [[0u64; umem::WHY_NOT.len()]; 3];
+        let mut by = [[0u64; umem::WHY_NOT.len()]; Policy::HOT_WHY.len()];
         let mut gib: BTreeMap<u64, [u64; umem::WHY_NOT.len()]> = BTreeMap::new();
         let mut maps: HashMap<usize, Map> = HashMap::default();
         let mut none = [0u64; umem::WHY_NOT.len()];
         for (&b, &(w, place)) in hot.iter().zip(&why) {
-            let h = self.hot_why.get(&b).map_or(0, |&h| usize::from(h)).min(2);
+            let h = self.hot_why.get(&b).map_or(0, |&h| usize::from(h)).min(Policy::HOT_WHY.len() - 1);
             by[h][w as usize] += 1;
             gib.entry(b * PAGE >> 32).or_insert([0; umem::WHY_NOT.len()])[w as usize] += 1;
             let Some(p) = place else {

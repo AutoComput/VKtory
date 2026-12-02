@@ -78,6 +78,8 @@ pub(crate) trait Shadows {
     fn held(&self) -> u64;
     /// How many more blocks fit under umem's limit (`shadow_room`).
     fn room(&self) -> u64;
+    /// Lets go of the copies of the blocks of `ranges` (`shadow_demote`).
+    fn demote(&self, ranges: &[(usize, u64)]);
 }
 
 impl Shadows for crate::tmem::TitleMemory {
@@ -99,6 +101,10 @@ impl Shadows for crate::tmem::TitleMemory {
 
     fn room(&self) -> u64 {
         self.m.shadow_room()
+    }
+
+    fn demote(&self, ranges: &[(usize, u64)]) {
+        self.m.shadow_demote(ranges);
     }
 }
 
@@ -148,6 +154,8 @@ pub(crate) struct Policy {
     pub(crate) let_go: u64,
     /// Copies made equal to written host pages, and the calls that did it (`carry`).
     pub(crate) refreshed: [u64; 2],
+    /// `VKB_VC_PRIORITY`: copies let go to make room for priority blocks.
+    priority_let_go: u64,
 }
 
 /// `VKB_VRAM_COPY` (ab, default on where title memory is host memory: Windows; `0` = no copies).
@@ -192,6 +200,7 @@ fn textures_dry() -> bool {
 
 mod census;
 pub mod gpuview;
+mod priority;
 mod refused;
 mod stuck;
 use stuck::stuck_on;
@@ -219,7 +228,7 @@ fn blocks_of(addr: u64, len: u64) -> std::ops::Range<u64> {
 
 impl Policy {
     /// Why a block cooled ([`Seen::Hot`]).
-    pub(crate) const HOT_WHY: [&'static str; 3] = ["refused while umem had room", "left out of a batch that copied some", "written by the CPU"];
+    pub(crate) const HOT_WHY: [&'static str; 4] = ["refused while umem had room", "left out of a batch that copied some", "written by the CPU", "let go for a priority block"];
     pub(crate) const WHY: [&'static str; WHYS] = ["unordered views", "copies", "readbacks, queries, labels", "textures in place", "buffers made for unordered access", "textures the GPU writes", "stores by address"];
     /// Indices into `WHY`.
     pub(crate) const UNORDERED: usize = 0;
@@ -434,6 +443,10 @@ impl Policy {
                     self.blocks.insert(b, St::Watching(now, h));
                     self.due.push_back((now, b));
                 }
+            } else if priority::first(b) && self.carry() {
+                // A priority block stays armed (`VKB_VC_PRIORITY`).
+                self.blocks.insert(b, St::Armed(h));
+                self.armed.push_back(b);
             } else {
                 // Not copied while others were (not a whole block at its address, or not
                 // bindable): watched again later, twice as late each time.
@@ -463,6 +476,9 @@ impl Policy {
             self.full = None;
             let mut take: Vec<(u64, u8)> = Vec::new();
             if self.carry() {
+                if priority::on() {
+                    self.priority_front();
+                }
                 while take.len() < PER_TICK {
                     let Some(b) = self.armed.pop_front() else { break };
                     if let Some(St::Armed(h)) = self.blocks.get(&b).copied() {
@@ -492,6 +508,9 @@ impl Policy {
                 !wet
             });
             take.sort_unstable();
+            if priority::on() {
+                self.priority_room(m, &take, now);
+            }
             // [`owned`]: the blocks the GPU writes are copied after the GPU work before them.
             let (gpu, dry): (Vec<_>, Vec<_>) = take.into_iter().partition(|(b, _)| self.gpu_owned.contains(b));
             for (take, gpu) in [(dry, false), (gpu, true)] {
@@ -546,6 +565,9 @@ impl Policy {
             if self.owned == Some(true) {
                 let [b, k, n] = std::mem::take(&mut self.carried);
                 line += &format!("; owned: GPU-written candidates {}, carried since the last line {b} blocks, {k} chunks, {:.1} MB", self.gpu_owned.len(), n as f64 / 1e6);
+            }
+            if priority::on() {
+                line += &format!("; priority: armed {}, copied {}, copies let go for them {}", self.blocks.iter().filter(|(b, s)| priority::first(**b) && matches!(s, St::Armed(_) | St::Watching(..))).count(), self.blocks.iter().filter(|(b, s)| priority::first(**b) && matches!(s, St::Copied(_))).count(), self.priority_let_go);
             }
             line += &format!("; stores by address: targets registered by buffer {}, by texture {}, by reach {}", self.by_address.counts[0], self.by_address.counts[1], self.by_address.counts[2]);
             if stuck_on() {
@@ -728,6 +750,8 @@ mod tests {
         fn room(&self) -> u64 {
             0
         }
+
+        fn demote(&self, _ranges: &[(usize, u64)]) {}
     }
 
     fn policy(carry: bool) -> Policy {
