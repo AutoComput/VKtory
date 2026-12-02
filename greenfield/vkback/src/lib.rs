@@ -3315,6 +3315,7 @@ impl Backend for VulkanBackend {
         if loc.remaining < need {
             return;
         }
+        if crate::opmem::on() { crate::opmem::indirect(base + args_offset, need, self.buffers.get(&count).map(|&(b, _)| b + count_offset)); }
         let code = match kind {
             IndirectKind::Draw => 0u32,
             IndirectKind::DrawIndexed => 1,

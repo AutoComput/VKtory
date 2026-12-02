@@ -8,6 +8,17 @@
 //!
 //! An op is listed for the first [`FIRST`] matches per prefix, then once per prefix every
 //! [`EVERY`] presents. Its lines go to the log at the next present (`at_present`, live/present.rs).
+//! The prefix `builder` names every pipeline of the ray-tracing structure builder (rtcheck.rs).
+//! `VKB_OP_MEM_EVERY=<presents>[:<ops>]` (debug, read once): every that many presents, up to
+//! `<ops>` ops per prefix (default 1) recorded before the next present are listed; a range listed
+//! already since that present is named again in one line.
+//!
+//! Each range's blocks say where they show from (a VRAM copy, card memory, host memory, no window),
+//! what the VRAM-copy policy holds for them (a block written lately with why it cooled), why umem
+//! gives the host ones no copy now (umem `WHY_NOT`), and the umem mapping its first block lies in.
+//! Title addresses (at or above 4 GiB, mapped) in the op's root constants, in the first 4 KiB of
+//! its constant views and root constant descriptors, and the record and count an ExecuteIndirect
+//! reads are listed as ranges too.
 //!
 //! What the listing holds, as the op is recorded: the root descriptors the shaders take, the root
 //! and view addresses handed in user words, the vertex and index buffers of a draw, and the buffer
@@ -25,7 +36,6 @@ use crate::addrstores::Target;
 use crate::vramcopy::{Policy, Seen};
 use crate::*;
 use ash::vk::Handle;
-use std::fmt::Write as _;
 use std::sync::{Mutex, OnceLock};
 
 /// Ops listed per prefix at the start of the run.
@@ -34,6 +44,10 @@ const FIRST: u32 = 3;
 const EVERY: u64 = 300;
 /// Slots looked at from each table's start.
 const WINDOW: u32 = 64;
+/// Bytes of a constant view read for title addresses.
+const CONST_READ: usize = 4096;
+/// Title addresses listed per constant source.
+const PTRS: usize = 16;
 /// Blocks looked at per range (a larger range is cut, and says so).
 const MAX_BLOCKS: u64 = 1 << 16;
 const PAGE: u64 = crate::texwatch::PAGE;
@@ -59,6 +73,11 @@ struct State {
     by_pipe: HashMap<u64, Vec<usize>>,
     slots: HashMap<u32, SlotView>,
     lines: Vec<String>,
+    /// `VKB_OP_MEM_EVERY`: (presents, ops per prefix); the ranges listed since its last present.
+    every: Option<(u64, u32)>,
+    listed: HashSet<(u64, u64)>,
+    /// The ExecuteIndirect being recorded: its record (address, bytes) and count address.
+    indirect: Option<(u64, u64, Option<u64>)>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -71,7 +90,11 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut g = state();
     let st = g.get_or_insert_with(|| {
         let prefixes: Vec<String> = crate::envc!("VKB_OP_MEM").unwrap_or("").split(',').map(|p| p.trim().to_ascii_lowercase()).filter(|p| !p.is_empty()).collect();
-        State { budget: vec![FIRST; prefixes.len()], prefixes, ..Default::default() }
+        let every = crate::envc!("VKB_OP_MEM_EVERY").ok().and_then(|v| {
+            let (p, n) = v.split_once(':').unwrap_or((v, "1"));
+            Some((p.trim().parse::<u64>().ok().filter(|&p| p > 0)?, n.trim().parse().unwrap_or(1)))
+        });
+        State { budget: vec![FIRST; prefixes.len()], prefixes, every, ..Default::default() }
     });
     f(st)
 }
@@ -95,13 +118,30 @@ pub(crate) fn at_present(presents: u64) -> Vec<String> {
         return Vec::new();
     }
     with(|st| {
-        if presents.is_multiple_of(EVERY) {
-            for b in &mut st.budget {
-                *b = (*b).max(1);
+        match st.every {
+            Some((every, ops)) => {
+                // The ops recorded before the next present only.
+                let burst = presents.is_multiple_of(every);
+                for b in &mut st.budget {
+                    *b = if burst { ops } else { 0 };
+                }
+                st.listed.clear();
             }
+            None if presents.is_multiple_of(EVERY) => {
+                for b in &mut st.budget {
+                    *b = (*b).max(1);
+                }
+            }
+            None => {}
         }
         std::mem::take(&mut st.lines)
     })
+}
+
+/// An ExecuteIndirect is being recorded: its record at title address `args` (`len` bytes) and its
+/// count at `count` (lib.rs `execute_indirect`).
+pub(crate) fn indirect(args: u64, len: u64, count: Option<u64>) {
+    with(|st| st.indirect = Some((args, len, count)));
 }
 
 /// Where the blocks of one range are shown from, and what the policy holds for them.
@@ -112,9 +152,16 @@ struct Look {
     host: (u64, u64),
     /// Blocks no window shows (not committed): (blocks, bytes).
     none: (u64, u64),
+    /// Host blocks that are card memory (VRAM, umem `card`): (blocks, bytes).
+    card: (u64, u64),
     copied: u64,
     watching: u64,
-    hot: u64,
+    hot: [u64; Policy::HOT_WHY.len()],
+    /// Host blocks by why umem gives them no copy now (umem `WHY_NOT`).
+    why_not: [u64; umem::WHY_NOT.len()],
+    /// The umem mapping of the first block shown, and how many mappings show the range.
+    place: Option<umem::BlockPlace>,
+    maps: u64,
     wet: [u64; Policy::WHY.len()],
     unknown: u64,
     cut: bool,
@@ -123,16 +170,22 @@ struct Look {
 impl Look {
     fn line(&self) -> String {
         let wet: u64 = self.wet.iter().sum();
-        let mut why = String::new();
-        for (i, &n) in self.wet.iter().enumerate().filter(|e| *e.1 != 0) {
-            let _ = write!(why, "{}{} {n}", if why.is_empty() { "" } else { ", " }, Policy::WHY[i]);
-        }
+        let list = |names: &[&str], n: &[u64]| n.iter().enumerate().filter(|e| *e.1 != 0).map(|(i, c)| format!("{} {c}", names[i])).collect::<Vec<_>>().join(", ");
+        let why = list(&Policy::WHY, &self.wet);
+        let hot: u64 = self.hot.iter().sum();
+        let hot_why = list(&Policy::HOT_WHY, &self.hot);
+        let place = self.place.map_or("no mapping".into(), |p| {
+            format!("first block in umem mapping {:#x}+{:#x} (umem block {}, {}{}, chunk off {:#x}), {} mapping(s)", p.map, p.len, p.block, p.kind.map_or("?".into(), |k| format!("{k:?}")), if p.cpu { "" } else { ", GPU-only" }, p.chunk_off, self.maps)
+        });
         format!(
-            "blocks {}{}: VRAM copy {} ({:#x} B), host {} ({:#x} B), not shown {} | policy: copied {}, watching {}, written lately {}, GPU-written {wet}{}, unknown {}",
+            "blocks {}{}: VRAM copy {} ({:#x} B), card memory {} ({:#x} B), host {} ({:#x} B; umem: {}), not shown {} | policy: copied {}, watching {}, written lately {hot}{}, GPU-written {wet}{}, unknown {} | {place}",
             self.blocks,
             if self.cut { " (cut)" } else { "" },
-            self.vram.0, self.vram.1, self.host.0, self.host.1, self.none.0,
-            self.copied, self.watching, self.hot,
+            self.vram.0, self.vram.1, self.card.0, self.card.1, self.host.0 - self.card.0, self.host.1 - self.card.1,
+            list(&umem::WHY_NOT, &self.why_not),
+            self.none.0,
+            self.copied, self.watching,
+            if hot_why.is_empty() { String::new() } else { format!(" ({hot_why})") },
             if why.is_empty() { String::new() } else { format!(" ({why})") },
             self.unknown
         )
@@ -166,6 +219,9 @@ impl VulkanBackend {
             b1 = b0 + MAX_BLOCKS;
             l.cut = true;
         }
+        let shown: Vec<usize> = (b0..b1).map(|b| (b * PAGE) as usize).collect();
+        let places = self.tm.as_ref().map_or_else(Vec::new, |t| t.m.shadow_why_not(&shown));
+        let mut last_map = None;
         for b in b0..b1 {
             let bytes = end.min((b + 1) * PAGE) - addr.max(b * PAGE);
             l.blocks += 1;
@@ -173,10 +229,26 @@ impl VulkanBackend {
             let e = if n == 0 { &mut l.none } else if c != 0 { &mut l.vram } else { &mut l.host };
             e.0 += 1;
             e.1 += bytes;
+            if let Some(&(why, place)) = places.get((b - b0) as usize) {
+                if n != 0 && c == 0 {
+                    l.why_not[why as usize] += 1;
+                    if why == 4 {
+                        l.card.0 += 1;
+                        l.card.1 += bytes;
+                    }
+                }
+                if let Some(p) = place {
+                    l.place.get_or_insert(p);
+                    if last_map != Some(p.map) {
+                        last_map = Some(p.map);
+                        l.maps += 1;
+                    }
+                }
+            }
             match self.vc.seen(b) {
                 Seen::Copied => l.copied += 1,
                 Seen::Watching => l.watching += 1,
-                Seen::Hot => l.hot += 1,
+                Seen::Hot(w) => l.hot[w.min(Policy::HOT_WHY.len() - 1)] += 1,
                 Seen::Wet(w) => l.wet[w.min(Policy::WHY.len() - 1)] += 1,
                 Seen::Unknown => l.unknown += 1,
             }
@@ -192,10 +264,15 @@ impl VulkanBackend {
     }
 
     fn range_line(&self, out: &mut Vec<String>, t: &mut Totals, how: &str, addr: u64, len: u64) {
+        if !with(|st| st.every.is_none() || st.listed.insert((addr, len))) {
+            t.ranges += 1;
+            out.push(format!("opmem   {how} {addr:#x}+{len:#x}: listed above since the last listing present"));
+            return;
+        }
         let l = self.look(addr, len);
         t.ranges += 1;
         t.vram += l.vram.1;
-        t.host += l.host.1;
+        t.host += l.host.1 - l.card.1;
         t.none += l.none.1;
         out.push(format!("opmem   {how} {addr:#x}+{len:#x}: {}", l.line()));
     }
@@ -227,6 +304,48 @@ impl VulkanBackend {
             out.push(format!("opmem   {how} {k} {:#x}+{:#x}: off its alignment, the shader reads vkback's copy (copied from title memory before the op)", v.addr, v.len));
         } else {
             self.range_line(out, t, &format!("{how} {k}"), v.addr, v.len);
+            if v.kind == 2 {
+                self.const_pointers(out, t, &format!("{how} {k} at {:#x}", v.addr), v.addr, v.len.min(CONST_READ as u64));
+            }
+        }
+    }
+
+    /// Title addresses in the first `len` bytes at `addr` (read now from the title's pages).
+    fn const_pointers(&self, out: &mut Vec<String>, t: &mut Totals, how: &str, addr: u64, len: u64) {
+        let mut b = vec![0u8; (len.min(CONST_READ as u64) as usize) & !3];
+        if b.is_empty() {
+            return;
+        }
+        if !crate::selfread::Peeker::new().is_some_and(|p| p.peek(addr, &mut b)) {
+            out.push(format!("opmem   {how}: {} bytes not readable for title addresses", b.len()));
+            return;
+        }
+        let w: Vec<u32> = b.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        self.pointer_lines(out, t, &format!("{how} (first {} bytes)", b.len()), &w);
+    }
+
+    /// Two words in a row of `w` that make a mapped title address at or above 4 GiB: each listed with
+    /// the range a store by address registered over it, else to its buffer resource's end, else its
+    /// block.
+    fn pointer_lines(&self, out: &mut Vec<String>, t: &mut Totals, how: &str, w: &[u32]) {
+        let Some(tm) = self.tm.as_ref() else { return };
+        let mut seen: Vec<u64> = Vec::new();
+        for (i, p) in w.windows(2).enumerate() {
+            let a = u64::from(p[0]) | u64::from(p[1]) << 32;
+            if !(1 << 32..1 << umem::TITLE_ADDRESS_BITS).contains(&a) || seen.contains(&a) || tm.device_address(a).is_none() {
+                continue;
+            }
+            seen.push(a);
+            if seen.len() > PTRS {
+                out.push(format!("opmem   {how}: more title addresses not listed"));
+                break;
+            }
+            let at = format!("{how} dword {i}: title address {a:#x}");
+            match (self.vc.by_address.registered(a), self.root_len(a, false)) {
+                (Some((s, e)), _) => self.range_line(out, t, &format!("{at}; the range stores by address registered over it:"), s, e - s),
+                (None, Some(len)) => self.range_line(out, t, &format!("{at}; to its buffer's end:"), a, len),
+                (None, None) => self.range_line(out, t, &format!("{at}; no buffer resource holds it; its block:"), a, 1),
+            }
         }
     }
 
@@ -236,9 +355,11 @@ impl VulkanBackend {
     pub(crate) fn op_mem(&mut self, stage: Stage, trs: &[Translated], stores: Option<&[Target]>) {
         let id = self.rec.cur_pipeline;
         let shaders: Vec<(String, String)> = self.pipelines.get(&id).map(|p| p.shaders.iter().map(|(st, x)| (st.clone(), self.cfg.shaders.get(*x as usize).map_or_else(|| "?".into(), |s| s.1.clone()))).collect()).unwrap_or_default();
+        let builder = self.builders.contains(&id);
         let picked = with(|st| {
+            let indirect = st.indirect.take();
             let prefixes = &st.prefixes;
-            let hit = st.by_pipe.entry(id).or_insert_with(|| (0..prefixes.len()).filter(|&i| shaders.iter().any(|s| s.1.to_ascii_lowercase().starts_with(&prefixes[i]))).collect()).clone();
+            let hit = st.by_pipe.entry(id).or_insert_with(|| (0..prefixes.len()).filter(|&i| (builder && prefixes[i] == "builder") || shaders.iter().any(|s| s.1.to_ascii_lowercase().starts_with(&prefixes[i]))).collect()).clone();
             if hit.is_empty() || hit.iter().all(|&i| st.budget[i] == 0) {
                 return None;
             }
@@ -246,9 +367,9 @@ impl VulkanBackend {
                 st.budget[i] = st.budget[i].saturating_sub(1);
             }
             let names: Vec<String> = hit.iter().map(|&i| st.prefixes[i].clone()).collect();
-            Some((names, st.slots.clone()))
+            Some((names, st.slots.clone(), indirect))
         });
-        let Some((hit, slots)) = picked else { return };
+        let Some((hit, slots, indirect)) = picked else { return };
         let compute = matches!(stage, Stage::Compute);
         let kind = if compute { "dispatch" } else { "draw" };
         let mut out = vec![format!(
@@ -304,6 +425,25 @@ impl VulkanBackend {
             }
             let what = match c { 'c' => "constant", 's' => "read", 'u' => "unordered", _ => "?" };
             self.root_line(&mut out, &mut t, &format!("root descriptor {c}{slot} ({what})"), self.rec.root_view(stage, slot), c == 'c');
+            if c == 'c'
+                && let Some(a) = self.rec.root_view(stage, slot)
+            {
+                self.const_pointers(&mut out, &mut t, &format!("root descriptor c{slot} at {a:#x}"), a, CONST_READ as u64);
+            }
+        }
+        for (slot, w) in self.rec.all_root_consts().into_iter().filter(|(k, _)| k.0 == stage).map(|(k, w)| (k.1, w)) {
+            out.push(format!("opmem   root constants {slot}: {}", w.iter().map(|x| format!("{x:x}")).collect::<Vec<_>>().join(",")));
+            self.pointer_lines(&mut out, &mut t, &format!("root constants {slot}"), &w);
+        }
+        if let Some((args, len, count)) = indirect {
+            let mut b = [0u8; 20];
+            let words = crate::selfread::Peeker::new().filter(|p| p.peek(args, &mut b[..len.min(20) as usize])).map_or("unreadable".into(), |_| b[..len.min(20) as usize].chunks(4).map(|c| format!("{:x}", u32::from_le_bytes(c.try_into().unwrap()))).collect::<Vec<_>>().join(","));
+            self.range_line(&mut out, &mut t, &format!("ExecuteIndirect record (words {words})"), args, len);
+            if let Some(c) = count {
+                let mut n = [0u8; 4];
+                let v = crate::selfread::Peeker::new().filter(|p| p.peek(c, &mut n)).map_or("unreadable".into(), |_| format!("{:x}", u32::from_le_bytes(n)));
+                self.range_line(&mut out, &mut t, &format!("ExecuteIndirect count (now {v})"), c, 4);
+            }
         }
         for (root, slot, dword) in words {
             if root {

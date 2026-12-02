@@ -21,6 +21,7 @@ mod mapping;
 pub mod loud;
 pub mod os;
 mod shadow;
+pub use shadow::{BlockPlace, WHY_NOT};
 mod shadowcarry;
 mod chunksrc;
 mod fault;

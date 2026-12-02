@@ -59,7 +59,8 @@ enum St {
 pub(crate) enum Seen {
     Copied,
     Watching,
-    Hot,
+    /// With an index into `Policy::HOT_WHY`.
+    Hot(usize),
     Wet(usize),
     Unknown,
 }
@@ -110,6 +111,8 @@ pub(crate) struct Policy {
     /// Backing blocks (backing address / 64 KiB) the GPU writes through some address: no address
     /// showing them gets a copy.
     wet_backing: HashSet<u64>,
+    /// Hot blocks: why they cooled (an index into `HOT_WHY`).
+    hot_why: HashMap<u64, u8>,
     /// Watching blocks in the order their guards were asked for.
     due: VecDeque<(Instant, u64)>,
     /// [`carry`]: blocks told written since their guard was asked for, in that order.
@@ -189,6 +192,7 @@ fn textures_dry() -> bool {
 
 mod census;
 pub mod gpuview;
+mod refused;
 mod stuck;
 use stuck::stuck_on;
 
@@ -214,6 +218,8 @@ fn blocks_of(addr: u64, len: u64) -> std::ops::Range<u64> {
 }
 
 impl Policy {
+    /// Why a block cooled ([`Seen::Hot`]).
+    pub(crate) const HOT_WHY: [&'static str; 3] = ["refused while umem had room", "left out of a batch that copied some", "written by the CPU"];
     pub(crate) const WHY: [&'static str; WHYS] = ["unordered views", "copies", "readbacks, queries, labels", "textures in place", "buffers made for unordered access", "textures the GPU writes", "stores by address"];
     /// Indices into `WHY`.
     pub(crate) const UNORDERED: usize = 0;
@@ -245,7 +251,7 @@ impl Policy {
         match self.blocks.get(&b) {
             Some(St::Watching(..) | St::Armed(_)) => Seen::Watching,
             Some(St::Copied(_)) => Seen::Copied,
-            Some(St::Hot(_)) => Seen::Hot,
+            Some(St::Hot(_)) => Seen::Hot(self.hot_why.get(&b).map_or(0, |&w| usize::from(w))),
             None => Seen::Unknown,
         }
     }
@@ -271,6 +277,7 @@ impl Policy {
 
     /// Block `b` is no candidate any more: its guard is let go (a copy it has is umem's to drop).
     fn forget(&mut self, b: u64) {
+        self.hot_why.remove(&b);
         match self.blocks.remove(&b) {
             Some(St::Copied(_)) => {
                 self.out.push((b * PAGE, PAGE | UNGUARD));
@@ -281,9 +288,11 @@ impl Policy {
         }
     }
 
-    /// Block `b` was written or could not be copied: its guard goes, and it is watched again later.
-    fn cool(&mut self, b: u64, heat: u8, now: Instant) {
+    /// Block `b` was written or could not be copied (`why`: an index into `HOT_WHY`): its guard
+    /// goes, and it is watched again later.
+    fn cool(&mut self, b: u64, heat: u8, now: Instant, why: u8) {
         self.blocks.insert(b, St::Hot(heat));
+        self.hot_why.insert(b, why);
         self.out.push((b * PAGE, PAGE | UNGUARD));
         self.retry.insert((now + COOL * (1 << heat.min(HEAT_MAX)), b));
     }
@@ -359,7 +368,7 @@ impl Policy {
                     }
                     Some(St::Hot(_)) | None => continue,
                 };
-                self.cool(b, heat, now);
+                self.cool(b, heat, now, 2);
             }
         }
     }
@@ -428,7 +437,7 @@ impl Policy {
             } else {
                 // Not copied while others were (not a whole block at its address, or not
                 // bindable): watched again later, twice as late each time.
-                self.cool(b, h, now);
+                self.cool(b, h, now, if refused { 0 } else { 1 });
             }
         }
     }
@@ -671,7 +680,8 @@ impl crate::VulkanBackend {
         let cover = self.gpu_view_tick();
         let card = crate::cardmem::line();
         let Some(t) = self.tm.as_ref() else { return card };
-        let lines: Vec<String> = [self.vc.tick(t), card, cover].into_iter().flatten().collect();
+        let refused = self.vc.refused_line(&t.m);
+        let lines: Vec<String> = [self.vc.tick(t), card, cover, refused].into_iter().flatten().collect();
         (!lines.is_empty()).then(|| lines.join("\nvkback live: "))
     }
 }
@@ -833,6 +843,6 @@ mod tests {
         p.armed(&[(0x10 * PAGE, 2 * PAGE)], &|_| None);
         p.tick(&f);
         assert!(matches!(p.seen(0x10), Seen::Copied));
-        assert!(matches!(p.seen(0x11), Seen::Hot), "not copied: watched again later");
+        assert!(matches!(p.seen(0x11), Seen::Hot(_)), "not copied: watched again later");
     }
 }

@@ -33,6 +33,33 @@ pub(crate) const SLOTS: u32 = (SLAB / BLOCK) as u32;
 /// Blocks copied in one submit (the state lock is held through the copy).
 const BATCH: usize = 512;
 
+/// Why a block takes no copy ([`Memory::shadow_why_not`]), by index.
+pub const WHY_NOT: [&str; 10] = [
+    "copyable",
+    "shows a copy",
+    "no mapping",
+    "a mapping starts inside the block",
+    "card memory",
+    "mapping smaller than a block",
+    "block runs past its mapping",
+    "chunk offset not 64 KiB aligned",
+    "not bindable",
+    "shown at another address not whole or not aligned",
+];
+
+/// The mapping that shows a block ([`Memory::shadow_why_not`]): its title address and length, the
+/// umem block (allocation) it maps, the chunk's kind, the block's chunk offset, whether the CPU
+/// sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockPlace {
+    pub map: usize,
+    pub len: u64,
+    pub block: u64,
+    pub kind: Option<crate::Kind>,
+    pub chunk_off: u64,
+    pub cpu: bool,
+}
+
 /// `UMEM_SHADOW_MB` (tune, read once): the VRAM the copies may take, in MiB. Default 4096 where
 /// title memory is host memory (Windows), else 0 (no copies).
 pub(crate) fn limit() -> u64 {
@@ -388,6 +415,64 @@ impl Memory {
             a += BLOCK as usize;
         }
         (copied, blocks)
+    }
+
+    /// For each title address of `addrs`, the 64 KiB block it lies in: why it takes no copy now (an
+    /// index into [`WHY_NOT`], 0 when [`Memory::shadow_promote`] would copy it), and the mapping
+    /// that shows it. The same tests as `block_at` and the promote's check of every address the
+    /// block is shown at, in that order. Read only (vkback's `VKB_OP_MEM` and `VKB_VC_REFUSED`).
+    pub fn shadow_why_not(&self, addrs: &[usize]) -> Vec<(u8, Option<BlockPlace>)> {
+        let st = self.lock_state();
+        let mut out = Vec::with_capacity(addrs.len());
+        // Blocks that pass the tests at their own address: (index into `out`, chunk block).
+        let mut shown: Vec<(usize, (u32, u64))> = Vec::new();
+        for &a in addrs {
+            let a = a / BLOCK as usize * BLOCK as usize;
+            let Some((&ms, m)) = st.maps.range(..=a).next_back().filter(|(&ms, m)| a < ms + m.len as usize) else {
+                let inside = st.maps.range(a..a + BLOCK as usize).next().is_some();
+                out.push((if inside { 3 } else { 2 }, None));
+                continue;
+            };
+            let off = m.chunk_off + (a - ms) as u64;
+            let chunk = st.chunks.get(&m.chunk);
+            let place = BlockPlace { map: ms, len: m.len, block: m.block, kind: chunk.map(|c| c.kind), chunk_off: off, cpu: m.cpu };
+            let why = if chunk.is_some_and(|c| c.card != 0) {
+                4
+            } else if a + BLOCK as usize > ms + m.len as usize {
+                if m.len < BLOCK { 5 } else { 6 }
+            } else if off % BLOCK != 0 {
+                7
+            } else if !bindable(a as u64 >> WIN_SHIFT) {
+                8
+            } else if st.shadow.blocks.get(&(m.chunk, off)).is_some_and(|e| e.at.contains(&a)) {
+                1
+            } else {
+                shown.push((out.len(), (m.chunk, off)));
+                0
+            };
+            out.push((why, Some(place)));
+        }
+        if !shown.is_empty() {
+            // Every address the chunk block is shown at must show it whole and block-aligned.
+            let mut bad: HashMap<(u32, u64), bool> = shown.iter().map(|s| (s.1, false)).collect();
+            let chunks: std::collections::HashSet<u32> = shown.iter().map(|s| s.1 .0).collect();
+            for (&ms, m) in st.maps.iter() {
+                if !chunks.contains(&m.chunk) { continue; }
+                let mut o = m.chunk_off / BLOCK * BLOCK;
+                while o < m.chunk_off + m.len {
+                    if let Some(b) = bad.get_mut(&(m.chunk, o)) {
+                        let whole = o >= m.chunk_off && o + BLOCK <= m.chunk_off + m.len;
+                        let a = ms as u64 + o.wrapping_sub(m.chunk_off);
+                        *b |= !whole || a % BLOCK != 0;
+                    }
+                    o += BLOCK;
+                }
+            }
+            for (i, key) in shown {
+                if bad[&key] { out[i].0 = 9; }
+            }
+        }
+        out
     }
 
     /// Each 64 KiB block of title addresses in `[start, start + len)` that a window shows, in address order:
