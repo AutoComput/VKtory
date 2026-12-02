@@ -260,6 +260,8 @@ pub(crate) fn live_guard(ranges: &[(u64, u64)]) {
         return;
     }
     LIVE_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Card memory is never guarded: its blocks are told written at every batch (`crate::card`).
+    let ranges = &crate::card::take_guards(ranges, BLOCK, UNGUARD, REPORT);
     install();
     // While a remapping is under way, protecting could outlive its note: then at the next batch.
     let reading = title_memory_reading_now();
@@ -335,6 +337,7 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize)> {
     let mut g = guards();
     let mut l = live();
     let mut w = std::mem::take(&mut *live_written());
+    w.extend(crate::card::watched_written(BLOCK));
     if w.is_empty() && (l.rearm.is_empty() || reading.is_none()) {
         return vec![];
     }

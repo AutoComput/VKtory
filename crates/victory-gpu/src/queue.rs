@@ -116,6 +116,8 @@ extern "system" fn release(this: This) -> u32 {
 
 /// A submission: recorded; vkback runs the lists.
 pub(crate) extern "system" fn execute(this: This, count: u32, lists: *const This) {
+    // The title's write-combined stores to card memory before the lists that read them.
+    crate::card::before_submit();
     // The heaps brought up to date first, so the slots this reads go to vkback with the Execute
     // (`record::slot`).
     #[cfg(windows)]
@@ -170,6 +172,7 @@ extern "system" fn marker(_: This) {
     }
 }
 pub(crate) extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
+    crate::card::before_submit();
     #[cfg(windows)]
     crate::record::call!(crate::record::Entry::Signal, this, fence, value);
     if fence.is_null() {

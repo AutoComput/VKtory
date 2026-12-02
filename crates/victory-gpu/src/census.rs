@@ -52,6 +52,9 @@ fn piece_of(at: usize) -> usize {
 /// Our code at `site` reaches `[at, at + len)`: counted where it lies in the range.
 #[inline]
 pub fn own(site: usize, at: usize, len: usize) {
+    if site != KERNEL_WRITE {
+        crate::card::own(site, at, len);
+    }
     let end = RANGE[1].load(Relaxed);
     if end == 0 {
         return;
@@ -74,6 +77,7 @@ fn own_slow(site: usize, at: usize, len: usize, start: usize, end: usize) {
 #[inline]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn kernel(at: usize, len: usize) {
+    crate::card::own(KERNEL_WRITE, at, len);
     let end = RANGE[1].load(Relaxed);
     if end == 0 || at >= end || at.saturating_add(len) <= RANGE[0].load(Relaxed) {
         return;

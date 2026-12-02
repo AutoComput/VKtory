@@ -15,6 +15,7 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+pub mod card;
 pub mod census;
 pub mod console;
 pub mod descriptor;
