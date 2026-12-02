@@ -104,8 +104,13 @@ pub const OP_LIVE_HOTKEY: u32 = 30;
 /// the title's previous Present, a2 = the title thread's CPU us in that time, a3 = heap-sync us (all
 /// threads), a4 = DirectStorage requests, a5 = DirectStorage KiB. ret 0; never waits.
 pub const OP_LIVE_FRAME: u32 = 31;
+/// vkback-unix only: card memory (umem `card_place`) at a0 = title address, a1 = bytes, which is one
+/// placeholder of the PE side's, handed over. ret 0: the range is CPU-mappable VRAM mapped there and bound
+/// into the title window (o0 = milliseconds the allocation took, o1 = memory type); negative: not placed
+/// (`OP_LAST_ERROR` says why), the range a placeholder again unless that text says otherwise.
+pub const OP_CARD_PLACE: u32 = 32;
 /// Entries of vkback-unix's call table (every call above).
-pub const LIVE_OP_COUNT: usize = OP_LIVE_FRAME as usize + 1;
+pub const LIVE_OP_COUNT: usize = OP_CARD_PLACE as usize + 1;
 /// Entries of umem-unix's call table: OP_HELLO..=OP_LAST_ERROR; the OP_LIVE_* calls are vkback-unix's
 /// only. Both counts derive from the last call of their table, and each table's array type
 /// (`[Entry; N]`) makes a missing or extra entry a build error. (OP_COUNT 27 was hand-kept,

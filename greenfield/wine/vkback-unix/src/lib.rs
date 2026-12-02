@@ -359,8 +359,20 @@ extern "C" fn last_error(args: *mut c_void) -> i32 {
 pub static __wine_unix_call_funcs: [Entry; LIVE_OP_COUNT] = [
     hello, create_bo, map_fd, close_fd, init, commit, commit_attr, view, unview, decommit, protect,
     pool_create, pool_view, pool_release, pool_destroy, pool_kind, locate, stats,
-    budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame,
+    budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame, card_place,
 ];
+
+/// `OP_CARD_PLACE`: card memory at a title address (umem `card_place`).
+extern "C" fn card_place(args: *mut c_void) -> i32 {
+    entry(args, |c, m| match m.card_place(c.a[0] as usize, c.a[1]) {
+        Ok(p) => {
+            c.o[0] = p.alloc_ms as u64;
+            c.o[1] = u64::from(p.ty);
+            0
+        }
+        Err(e) => fail(e),
+    })
+}
 
 // ---- vkback live --------------------------------------------------------------------------
 
