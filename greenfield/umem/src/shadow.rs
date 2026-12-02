@@ -440,7 +440,7 @@ impl Memory {
                 4
             } else if a + BLOCK as usize > ms + m.len as usize {
                 if m.len < BLOCK { 5 } else { 6 }
-            } else if off % BLOCK != 0 {
+            } else if !off.is_multiple_of(BLOCK) {
                 7
             } else if !bindable(a as u64 >> WIN_SHIFT) {
                 8
@@ -463,7 +463,7 @@ impl Memory {
                     if let Some(b) = bad.get_mut(&(m.chunk, o)) {
                         let whole = o >= m.chunk_off && o + BLOCK <= m.chunk_off + m.len;
                         let a = ms as u64 + o.wrapping_sub(m.chunk_off);
-                        *b |= !whole || a % BLOCK != 0;
+                        *b |= !whole || !a.is_multiple_of(BLOCK);
                     }
                     o += BLOCK;
                 }
