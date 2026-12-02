@@ -79,7 +79,10 @@ jobs:
 
       # xtask's tests include the asset policy (repository_passes_policy) and lint_tables_match.
       - name: Tests, root workspace
-        run: cargo test -p victory-shader -p victory-formats -p victory-core -p xtask --locked
+        run: |
+          cargo test -p victory-shader -p victory-formats -p victory-core -p xtask --locked
+          # victory-gpu's native lib tests: a cfg(windows) item left on shared code broke their build unseen (c3fe670).
+          cargo test -p victory-gpu --lib --locked
       - name: Tests, greenfield
         working-directory: greenfield
         run: |
