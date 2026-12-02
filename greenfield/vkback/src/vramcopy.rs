@@ -156,6 +156,8 @@ pub(crate) struct Policy {
     pub(crate) refreshed: [u64; 2],
     /// `VKB_VC_PRIORITY`: copies let go to make room for priority blocks.
     priority_let_go: u64,
+    /// `VKB_VC_PRIORITY=stores`: the blocks of the targets of stores by address.
+    prio: HashSet<u64>,
 }
 
 /// `VKB_VRAM_COPY` (ab, default on where title memory is host memory: Windows; `0` = no copies).
@@ -443,7 +445,7 @@ impl Policy {
                     self.blocks.insert(b, St::Watching(now, h));
                     self.due.push_back((now, b));
                 }
-            } else if priority::first(b) && self.carry() {
+            } else if self.first(b) && self.carry() {
                 // A priority block stays armed (`VKB_VC_PRIORITY`).
                 self.blocks.insert(b, St::Armed(h));
                 self.armed.push_back(b);
@@ -567,7 +569,7 @@ impl Policy {
                 line += &format!("; owned: GPU-written candidates {}, carried since the last line {b} blocks, {k} chunks, {:.1} MB", self.gpu_owned.len(), n as f64 / 1e6);
             }
             if priority::on() {
-                line += &format!("; priority: armed {}, copied {}, copies let go for them {}", self.blocks.iter().filter(|(b, s)| priority::first(**b) && matches!(s, St::Armed(_) | St::Watching(..))).count(), self.blocks.iter().filter(|(b, s)| priority::first(**b) && matches!(s, St::Copied(_))).count(), self.priority_let_go);
+                line += &format!("; priority: armed {}, copied {}, copies let go for them {}", self.blocks.iter().filter(|(b, s)| self.first(**b) && matches!(s, St::Armed(_) | St::Watching(..))).count(), self.blocks.iter().filter(|(b, s)| self.first(**b) && matches!(s, St::Copied(_))).count(), self.priority_let_go);
             }
             line += &format!("; stores by address: targets registered by buffer {}, by texture {}, by reach {}", self.by_address.counts[0], self.by_address.counts[1], self.by_address.counts[2]);
             if stuck_on() {

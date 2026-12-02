@@ -253,6 +253,7 @@ impl crate::VulkanBackend {
                 None => {
                     let r = bound(a, hull(self.buffers.values().copied(), a), self.vc.by_address.texture_hull(a));
                     self.vc_gpu_writes(r.0, r.1 - r.0, crate::vramcopy::STORES_BY_ADDRESS);
+                    self.vc.priority_target(a, r.0, r.1);
                     let s = &mut self.vc.by_address;
                     if s.done.len() >= DONE_MAX {
                         s.done.clear();
